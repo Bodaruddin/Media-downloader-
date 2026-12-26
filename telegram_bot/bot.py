@@ -81,9 +81,30 @@ DB_PATH: str = os.getenv("DB_PATH", "bot_stats.sqlite3")
 COOKIES_FILE: Optional[str] = os.getenv("COOKIES_FILE") or None
 COOKIES_B64: str = os.getenv("COOKIES_B64", "").strip()
 PROXY_URL: Optional[str] = os.getenv("PROXY_URL") or None
+TERABOX_COOKIE: str = os.getenv("TERABOX_COOKIE", "").strip()
+TERABOX_API_URL: str = os.getenv("TERABOX_API_URL", "").strip()
 MAX_CONCURRENT_DOWNLOADS: int = max(1, int(os.getenv("MAX_CONCURRENT_DOWNLOADS", "3")))
 PENDING_TTL_SECONDS: int = 900  # 15 minutes
 PROGRESS_EDIT_INTERVAL: float = 1.6  # seconds between progress edits
+
+TERABOX_DOMAINS = (
+    "terabox.com",
+    "1024terabox.com",
+    "1024tera.com",
+    "teraboxapp.com",
+    "teraboxlink.com",
+    "teraboxlinke.com",
+    "teraboxurl.com",
+    "4funbox.com",
+    "4funbox.co",
+    "mirrobox.com",
+    "nephobox.com",
+    "momerybox.com",
+    "tibibox.com",
+    "terasharelink.com",
+    "terafileshare.com",
+    "freeterabox.com",
+)
 
 
 def inspect_cookies_file(path: Optional[str]) -> tuple[bool, bool, bool]:
@@ -163,6 +184,7 @@ QUALITY_OPTIONS: dict[str, str] = {
     "480": "480p",
     "360": "360p",
     "audio": "MP3",
+    "terabox": "Original",
 }
 
 
@@ -351,6 +373,13 @@ def is_safe_public_url(raw_url: str) -> bool:
         return False
 
 
+def is_terabox_url(url: str) -> bool:
+    host = (urlparse(url).hostname or "").lower()
+    if any(host == d or host.endswith(f".{d}") for d in TERABOX_DOMAINS):
+        return True
+    return any(key in host for key in ("terabox", "1024tera", "terashare", "terafileshare"))
+
+
 def detect_platform(url: str) -> str:
     host = (urlparse(url).hostname or "").lower()
     if "youtube.com" in host or "youtu.be" in host:
@@ -365,6 +394,8 @@ def detect_platform(url: str) -> str:
         return "Facebook"
     if "reddit.com" in host or "redd.it" in host:
         return "Reddit"
+    if is_terabox_url(url):
+        return "TeraBox"
     return host.removeprefix("www.") or "Web"
 
 
@@ -414,6 +445,12 @@ def friendly_error_message(exc: Exception, is_admin: bool = False) -> str:
         )
     elif "mozilla" in raw or "netscape" in raw or "cookiejar" in raw or "loaderror" in raw:
         msg = "🍪 Your cookies.txt format is invalid (must be tab-separated Netscape format). Re-export it directly without editing."
+    elif "terabox" in raw:
+        msg = (
+            "☁️ TeraBox blocked or couldn't resolve this link.\n\n"
+            "TeraBox isn't supported by yt-dlp directly. To enable it, set "
+            "TERABOX_COOKIE (your ndus cookie) or TERABOX_API_URL in Render → Environment."
+        )
     elif "no player url" in raw or "javascript runtime" in raw or "deno" in raw or "ejs" in raw or "nsig" in raw or "signature" in raw:
         msg = "⚙️ YouTube player extraction failed. Redeploy using the updated Dockerfile (latest yt-dlp + Deno)."
     elif "requested format is not available" in raw or "no video formats" in raw or "page needs to be reloaded" in raw:
@@ -510,6 +547,18 @@ def _is_retryable_yt_error(exc: Exception) -> bool:
 # Quality Selection & Keyboard Builder
 # ---------------------------------------------------------------------------
 def build_quality_keyboard(req: PendingRequest) -> InlineKeyboardMarkup:
+    if req.platform == "TeraBox":
+        buttons = [
+            [
+                InlineKeyboardButton(
+                    "📥 Download Video (Original)",
+                    callback_data=f"dl:{req.token}:terabox",
+                )
+            ],
+            [InlineKeyboardButton("✖ Cancel", callback_data=f"cancel:{req.token}")],
+        ]
+        return InlineKeyboardMarkup(buttons)
+
     if req.is_carousel:
         buttons = [
             [
@@ -554,8 +603,176 @@ def build_format_string(quality: str) -> str:
 # ---------------------------------------------------------------------------
 # Core Media Inspection & Download Functions
 # ---------------------------------------------------------------------------
+def _terabox_headers(referer: str) -> dict[str, str]:
+    headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) "
+            "Chrome/131.0.0.0 Safari/537.36"
+        ),
+        "Accept": "application/json, text/plain, */*",
+        "Referer": referer,
+    }
+    if TERABOX_COOKIE:
+        cookie = TERABOX_COOKIE if "=" in TERABOX_COOKIE else f"ndus={TERABOX_COOKIE}"
+        headers["Cookie"] = cookie
+    return headers
+
+
+def _extract_terabox_surl(url: str) -> Optional[str]:
+    parsed = urlparse(url)
+    from urllib.parse import parse_qs
+
+    qs = parse_qs(parsed.query)
+    if qs.get("surl"):
+        return qs["surl"][0]
+    match = re.search(r"/(?:s|al|sharing)/1([A-Za-z0-9_-]+)", parsed.path)
+    if match:
+        return match.group(1)
+    match = re.search(r"/(?:s|al|sharing)/([A-Za-z0-9_-]+)", parsed.path)
+    return match.group(1).lstrip("1") if match else None
+
+
+async def resolve_terabox_media(url: str) -> dict[str, Any]:
+    """Resolve a TeraBox share link via TERABOX_API_URL or direct share/list parsing."""
+    import httpx
+    from urllib.parse import quote
+
+    if TERABOX_API_URL:
+        sep = "&" if "?" in TERABOX_API_URL else "?"
+        api_url = f"{TERABOX_API_URL}{sep}url={quote(url, safe='')}"
+        async with httpx.AsyncClient(timeout=30, follow_redirects=True) as client:
+            resp = await client.get(api_url)
+            resp.raise_for_status()
+            data = resp.json()
+        dlink = (
+            data.get("direct_link")
+            or data.get("dlink")
+            or data.get("download_url")
+            or data.get("url")
+        )
+        if not dlink:
+            raise RuntimeError("TeraBox API returned no direct download URL.")
+        filename = data.get("file_name") or data.get("filename") or data.get("title") or "terabox_video.mp4"
+        size = int(data.get("size") or data.get("sizebytes") or 0)
+        return {"title": filename, "dlink": dlink, "size": size, "duration": None, "is_carousel": False, "item_count": 1}
+
+    headers = _terabox_headers("https://www.terabox.com/")
+    async with httpx.AsyncClient(timeout=30, follow_redirects=True, headers=headers) as client:
+        page_resp = await client.get(url)
+        page_resp.raise_for_status()
+        final_url = str(page_resp.url)
+        html_body = page_resp.text
+
+        surl = _extract_terabox_surl(final_url) or _extract_terabox_surl(url)
+        js_token_match = re.search(r"fn%28%22([A-F0-9]+)%22%29", html_body) or re.search(
+            r'jsToken\s*=\s*["\']([A-Za-z0-9]+)["\']', html_body
+        )
+        logid_match = re.search(r'dp-logid["\']?\s*[:=]\s*["\']?(\d+)', html_body)
+
+        if not surl or not js_token_match:
+            raise RuntimeError(
+                "TeraBox share page requires login cookie (TERABOX_COOKIE=ndus=...) or TERABOX_API_URL."
+            )
+
+        host = urlparse(final_url).hostname or "www.terabox.com"
+        params = {
+            "app_id": "250528",
+            "web": "1",
+            "channel": "dubox",
+            "clienttype": "0",
+            "jsToken": js_token_match.group(1),
+            "dp-logid": logid_match.group(1) if logid_match else "",
+            "shorturl": surl,
+            "root": "1",
+        }
+        list_resp = await client.get(
+            f"https://{host}/share/list",
+            params=params,
+            headers=_terabox_headers(final_url),
+        )
+        list_resp.raise_for_status()
+        payload = list_resp.json()
+
+        if payload.get("errno", -1) != 0 or not payload.get("list"):
+            raise RuntimeError(
+                f"TeraBox API errno={payload.get('errno')} (set TERABOX_COOKIE=ndus=... or TERABOX_API_URL)."
+            )
+
+        item = payload["list"][0]
+        if str(item.get("isdir", "0")) == "1":
+            raise RuntimeError("TeraBox folder links aren't supported yet. Send a single video link.")
+        dlink = item.get("dlink")
+        if not dlink:
+            raise RuntimeError("TeraBox did not return a direct download link (TERABOX_COOKIE required).")
+
+        return {
+            "title": item.get("server_filename") or "terabox_video.mp4",
+            "dlink": dlink,
+            "size": int(item.get("size") or 0),
+            "duration": None,
+            "is_carousel": False,
+            "item_count": 1,
+        }
+
+
+async def download_terabox_media(
+    url: str,
+    target_dir: Path,
+    progress_callback: Any,
+) -> list[Path]:
+    """Stream direct file from resolved TeraBox link with 50 MB size guard."""
+    import httpx
+
+    info = await resolve_terabox_media(url)
+    dlink = info["dlink"]
+    if not is_safe_public_url(dlink):
+        raise RuntimeError("TeraBox returned an unsafe or invalid download URL.")
+
+    declared_size = int(info.get("size") or 0)
+    if declared_size > MAX_FILE_SIZE_BYTES:
+        raise RuntimeError(
+            f"TeraBox file is {format_bytes(declared_size)}, exceeding Telegram's {MAX_FILE_SIZE_MB:.0f} MB limit."
+        )
+
+    safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", info["title"])[:80].strip("_") or "terabox_video.mp4"
+    out_path = target_dir / safe_name
+
+    headers = _terabox_headers("https://www.terabox.com/")
+    downloaded = 0
+    async with httpx.AsyncClient(timeout=120, follow_redirects=True, headers=headers) as client:
+        async with client.stream("GET", dlink) as resp:
+            resp.raise_for_status()
+            total = int(resp.headers.get("Content-Length") or declared_size or 0)
+            if total > MAX_FILE_SIZE_BYTES:
+                raise RuntimeError(
+                    f"TeraBox file is {format_bytes(total)}, exceeding Telegram's {MAX_FILE_SIZE_MB:.0f} MB limit."
+                )
+            with out_path.open("wb") as fh:
+                async for chunk in resp.aiter_bytes(chunk_size=128 * 1024):
+                    downloaded += len(chunk)
+                    if downloaded > MAX_FILE_SIZE_BYTES:
+                        out_path.unlink(missing_ok=True)
+                        raise RuntimeError(
+                            f"TeraBox file exceeded Telegram's {MAX_FILE_SIZE_MB:.0f} MB limit."
+                        )
+                    fh.write(chunk)
+                    if total:
+                        await progress_callback(downloaded / total * 100.0, format_bytes(downloaded))
+    await progress_callback(100.0, format_bytes(downloaded))
+    return [out_path]
+
+
 async def extract_media_info(url: str) -> dict[str, Any]:
     """Fetch metadata without downloading media files."""
+    if is_terabox_url(url):
+        info = await resolve_terabox_media(url)
+        return {
+            "title": info["title"],
+            "duration": info["duration"],
+            "is_carousel": False,
+            "item_count": 1,
+        }
 
     def _inspect() -> dict[str, Any]:
         strategies = YOUTUBE_CLIENT_STRATEGIES if _is_youtube_url(url) else [None]
@@ -675,6 +892,9 @@ async def download_media(
             await status_message.edit_text(text, parse_mode=ParseMode.HTML)
         except (BadRequest, RetryAfter):
             pass
+
+    if is_terabox_url(url) or quality == "terabox":
+        return await download_terabox_media(url, target_dir, edit_progress)
 
     if quality == "carousel" and ENABLE_GALLERY_DL and "instagram.com" in url.lower():
         return await download_instagram_carousel(url, target_dir, edit_progress)
