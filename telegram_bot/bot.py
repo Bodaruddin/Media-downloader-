@@ -431,11 +431,21 @@ def prune_pending_requests() -> None:
 def friendly_error_message(exc: Exception, is_admin: bool = False) -> str:
     """Convert raw yt-dlp exceptions into clear user-facing explanations."""
     raw = str(exc).lower()
-    if "private" in raw or "this video is private" in raw:
+    if "terabox" in raw:
+        msg = (
+            "☁️ TeraBox blocked or couldn't resolve this link.\n\n"
+            "Set TERABOX_COOKIE (your ndus cookie) or TERABOX_API_URL in Render → Environment."
+        )
+    elif "private" in raw or "this video is private" in raw:
         msg = "🔒 This media is private. Only public posts can be downloaded."
-    elif "age" in raw or "sign in to confirm your age" in raw:
+    elif (
+        "age-restricted" in raw
+        or "age restricted" in raw
+        or "confirm your age" in raw
+        or "inappropriate for some users" in raw
+    ):
         msg = "🔞 This video is age-restricted and requires authenticated cookies."
-    elif "geo" in raw or "not available in your country" in raw:
+    elif "geo-blocked" in raw or "not available in your country" in raw or "geo restricted" in raw:
         msg = "🌍 This content is geo-blocked in the bot server's region."
     elif "not a bot" in raw or "confirm you're not a bot" in raw:
         msg = (
@@ -445,12 +455,6 @@ def friendly_error_message(exc: Exception, is_admin: bool = False) -> str:
         )
     elif "mozilla" in raw or "netscape" in raw or "cookiejar" in raw or "loaderror" in raw:
         msg = "🍪 Your cookies.txt format is invalid (must be tab-separated Netscape format). Re-export it directly without editing."
-    elif "terabox" in raw:
-        msg = (
-            "☁️ TeraBox blocked or couldn't resolve this link.\n\n"
-            "TeraBox isn't supported by yt-dlp directly. To enable it, set "
-            "TERABOX_COOKIE (your ndus cookie) or TERABOX_API_URL in Render → Environment."
-        )
     elif "no player url" in raw or "javascript runtime" in raw or "deno" in raw or "ejs" in raw or "nsig" in raw or "signature" in raw:
         msg = "⚙️ YouTube player extraction failed. Redeploy using the updated Dockerfile (latest yt-dlp + Deno)."
     elif "requested format is not available" in raw or "no video formats" in raw or "page needs to be reloaded" in raw:
