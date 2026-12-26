@@ -79,9 +79,40 @@ ENABLE_GALLERY_DL: bool = os.getenv("ENABLE_GALLERY_DL", "true").lower() == "tru
 TEMP_DIR: Optional[str] = os.getenv("TEMP_DIR") or None
 DB_PATH: str = os.getenv("DB_PATH", "bot_stats.sqlite3")
 COOKIES_FILE: Optional[str] = os.getenv("COOKIES_FILE") or None
+COOKIES_B64: str = os.getenv("COOKIES_B64", "").strip()
+PROXY_URL: Optional[str] = os.getenv("PROXY_URL") or None
 MAX_CONCURRENT_DOWNLOADS: int = max(1, int(os.getenv("MAX_CONCURRENT_DOWNLOADS", "3")))
 PENDING_TTL_SECONDS: int = 900  # 15 minutes
 PROGRESS_EDIT_INTERVAL: float = 1.6  # seconds between progress edits
+
+
+def resolve_writable_cookies_file() -> Optional[str]:
+    """Locate cookies from COOKIES_FILE, Render Secret File, or COOKIES_B64.
+
+    Copies into a writable temp file so yt-dlp never fails on read-only mounts
+    such as /etc/secrets/cookies.txt on Render.
+    """
+    import base64
+
+    target = Path(tempfile.gettempdir()) / "tgdl_cookies.txt"
+
+    if COOKIES_B64:
+        try:
+            decoded = base64.b64decode(COOKIES_B64)
+            target.write_bytes(decoded)
+            return str(target)
+        except Exception as exc:
+            logger.warning("Failed to decode COOKIES_B64: %s", exc)
+
+    for candidate in (COOKIES_FILE, "/etc/secrets/cookies.txt", "cookies.txt"):
+        if candidate and Path(candidate).is_file():
+            try:
+                shutil.copyfile(candidate, target)
+                return str(target)
+            except OSError as exc:
+                logger.warning("Could not copy cookies file %s: %s", candidate, exc)
+                return candidate
+    return None
 
 ADMIN_IDS: set[int] = {
     int(part.strip())
@@ -345,8 +376,15 @@ def friendly_error_message(exc: Exception) -> str:
         return "🔞 This video is age-restricted and requires authenticated cookies."
     if "geo" in raw or "not available in your country" in raw:
         return "🌍 This content is geo-blocked in the bot server's region."
+    if "not a bot" in raw or "confirm you're not a bot" in raw:
+        return (
+            "🤖 YouTube blocked this server's IP with a bot check.\n\n"
+            "Fix: export cookies.txt from a logged-in browser and upload it in "
+            "Render → Environment → Secret Files as cookies.txt, then redeploy. "
+            "(TikTok, X, and Reddit links usually work without cookies.)"
+        )
     if "login" in raw or "cookies" in raw or "requested content is not available" in raw:
-        return "🔐 The platform requires a login or cookies to access this post."
+        return "🔐 This platform requires login cookies to access this post. Add cookies.txt in Render → Secret Files."
     if "live event" in raw or "is live" in raw:
         return "📡 Live streams cannot be downloaded while broadcasting."
     if "unsupported url" in raw:
@@ -388,8 +426,14 @@ def base_ydl_opts() -> dict[str, Any]:
             )
         },
     }
-    if COOKIES_FILE and Path(COOKIES_FILE).is_file():
-        opts["cookiefile"] = COOKIES_FILE
+    cookie_path = resolve_writable_cookies_file()
+    if cookie_path:
+        opts["cookiefile"] = cookie_path
+    else:
+        # Try mobile/TV YouTube clients when no cookies are supplied (helps bypass basic checks)
+        opts["extractor_args"] = {"youtube": {"player_client": ["android_vr", "tv", "web"]}}
+    if PROXY_URL:
+        opts["proxy"] = PROXY_URL
     return opts
 
 
@@ -496,8 +540,9 @@ async def download_instagram_carousel(
         "--directory",
         str(target_dir),
     ]
-    if COOKIES_FILE and Path(COOKIES_FILE).is_file():
-        cmd.extend(["--cookies", COOKIES_FILE])
+    cookie_path = resolve_writable_cookies_file()
+    if cookie_path:
+        cmd.extend(["--cookies", cookie_path])
     cmd.append(url)
 
     await progress_callback(25.0, "Fetching carousel media...")
@@ -779,12 +824,32 @@ async def handle_quota(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     )
 
 
+async def handle_myid(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    user = update.effective_user
+    if not user or not update.message:
+        return
+    await update.message.reply_text(
+        f"🆔 Your Telegram User ID: <code>{user.id}</code>\n\n"
+        f"Paste this number into <code>ADMIN_IDS</code> in Render → Environment to unlock /admin.",
+        parse_mode=ParseMode.HTML,
+    )
+
+
 async def handle_admin(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     user = update.effective_user
     if not update.message:
         return
     if not user or user.id not in ADMIN_IDS:
-        await update.message.reply_text("⛔ This command is restricted to bot admins.")
+        uid_note = (
+            f"\n\nYour Telegram User ID: <code>{user.id}</code>\n"
+            f"Set <code>ADMIN_IDS={user.id}</code> in Render → Environment and redeploy."
+            if user
+            else ""
+        )
+        await update.message.reply_text(
+            f"⛔ This command is restricted to bot admins.{uid_note}",
+            parse_mode=ParseMode.HTML,
+        )
         return
     stats = await DB.get_admin_stats()
     top_lines = (
@@ -1007,6 +1072,7 @@ def main() -> None:
     app.add_handler(CommandHandler("start", handle_start))
     app.add_handler(CommandHandler("help", handle_help))
     app.add_handler(CommandHandler("quota", handle_quota))
+    app.add_handler(CommandHandler("myid", handle_myid))
     app.add_handler(CommandHandler("admin", handle_admin))
     app.add_handler(CallbackQueryHandler(handle_quality_callback))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_link))
