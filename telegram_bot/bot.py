@@ -607,21 +607,54 @@ def build_format_string(quality: str) -> str:
 # ---------------------------------------------------------------------------
 # Core Media Inspection & Download Functions
 # ---------------------------------------------------------------------------
-def _terabox_headers(referer: str) -> dict[str, str]:
+def _terabox_headers(referer: str, ajax: bool = False) -> dict[str, str]:
     headers = {
         "User-Agent": (
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
             "AppleWebKit/537.36 (KHTML, like Gecko) "
             "Chrome/131.0.0.0 Safari/537.36"
         ),
-        "Accept": "text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8",
+        "Accept": (
+            "application/json, text/plain, */*"
+            if ajax
+            else "text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8"
+        ),
         "Accept-Language": "en-US,en;q=0.9",
         "Referer": referer,
     }
-    raw_cookie = TERABOX_COOKIE.strip().strip('"').strip("'").replace("\n", "").replace("\r", "")
-    if raw_cookie:
-        headers["Cookie"] = raw_cookie if "=" in raw_cookie else f"ndus={raw_cookie}"
+    if ajax:
+        headers["X-Requested-With"] = "XMLHttpRequest"
     return headers
+
+
+def _terabox_cookie_domain(host: str) -> str:
+    parts = [p for p in host.lower().split(".") if p]
+    if len(parts) >= 2:
+        return "." + ".".join(parts[-2:])
+    return host.lower()
+
+
+def _apply_terabox_cookie(client: Any, host: str) -> bool:
+    """Inject TERABOX_COOKIE into httpx CookieJar so server cookies stay intact."""
+    raw = TERABOX_COOKIE.strip().strip('"').strip("'").replace("\n", "").replace("\r", "")
+    if not raw:
+        return False
+    domain = _terabox_cookie_domain(host)
+    if "=" in raw:
+        applied = False
+        for part in raw.split(";"):
+            item = part.strip()
+            if "=" not in item:
+                continue
+            name, val = item.split("=", 1)
+            name = name.strip()
+            val = val.strip().strip('"').strip("'")
+            if name and val:
+                client.cookies.set(name, val, domain=domain)
+                applied = True
+        return applied
+    client.cookies.set("ndus", raw, domain=domain)
+    return True
 
 
 def _extract_terabox_surl(url: str) -> Optional[str]:
@@ -652,8 +685,28 @@ def _extract_js_token(html_body: str) -> Optional[str]:
     return None
 
 
+def _terabox_result_from_item(
+    item: dict[str, Any],
+    dlink: str,
+    mode: str = "direct",
+    m3u8_content: str = "",
+    referer: str = "",
+) -> dict[str, Any]:
+    return {
+        "title": item.get("server_filename") or "terabox_video.mp4",
+        "dlink": dlink,
+        "mode": mode,
+        "m3u8_content": m3u8_content,
+        "referer": referer,
+        "size": int(item.get("size") or 0),
+        "duration": None,
+        "is_carousel": False,
+        "item_count": 1,
+    }
+
+
 async def resolve_terabox_media(url: str) -> dict[str, Any]:
-    """Resolve a TeraBox share link via TERABOX_API_URL, /share/list, or /api/shorturlinfo."""
+    """Resolve a TeraBox share link via TERABOX_API_URL, /share/list, /api/shorturlinfo, or /share/streaming."""
     import httpx
     from urllib.parse import quote
 
@@ -674,27 +727,49 @@ async def resolve_terabox_media(url: str) -> dict[str, Any]:
             raise RuntimeError("TeraBox API returned no direct download URL.")
         filename = data.get("file_name") or data.get("filename") or data.get("title") or "terabox_video.mp4"
         size = int(data.get("size") or data.get("sizebytes") or 0)
-        return {"title": filename, "dlink": dlink, "size": size, "duration": None, "is_carousel": False, "item_count": 1}
+        return {
+            "title": filename,
+            "dlink": dlink,
+            "mode": "direct",
+            "m3u8_content": "",
+            "referer": "",
+            "size": size,
+            "duration": None,
+            "is_carousel": False,
+            "item_count": 1,
+        }
 
     surl = _extract_terabox_surl(url)
-    candidates = [url]
+    candidates: list[str] = []
     if surl:
+        # Canonical TeraBox hosts skip ad-wrapper shorteners (e.g. teraboxlinke.com/al/...)
         candidates.extend([
             f"https://www.1024terabox.com/sharing/link?surl={surl}",
             f"https://www.terabox.com/sharing/link?surl={surl}",
             f"https://www.1024tera.com/sharing/link?surl={surl}",
         ])
+    candidates.append(url)
 
     errors: list[str] = []
     has_cookie = bool(TERABOX_COOKIE.strip())
+    seen_final_hosts: set[str] = set()
 
     async with httpx.AsyncClient(timeout=30, follow_redirects=True) as client:
         for candidate_url in candidates:
             host = urlparse(candidate_url).hostname or "www.terabox.com"
             try:
-                page_resp = await client.get(candidate_url, headers=_terabox_headers(f"https://{host}/"))
+                _apply_terabox_cookie(client, host)
+                page_resp = await client.get(
+                    candidate_url,
+                    headers=_terabox_headers(f"https://{host}/"),
+                )
                 final_url = str(page_resp.url)
                 final_host = urlparse(final_url).hostname or host
+                if final_host in seen_final_hosts:
+                    continue
+                seen_final_hosts.add(final_host)
+                _apply_terabox_cookie(client, final_host)
+
                 html_body = page_resp.text
                 resolved_surl = _extract_terabox_surl(final_url) or surl
                 js_token = _extract_js_token(html_body)
@@ -706,83 +781,241 @@ async def resolve_terabox_media(url: str) -> dict[str, Any]:
 
                 # 1) Try /share/list when jsToken is available
                 if js_token:
-                    params = {
-                        "app_id": "250528",
-                        "web": "1",
-                        "channel": "dubox",
-                        "clienttype": "0",
-                        "jsToken": js_token,
-                        "dp-logid": logid_match.group(1) if logid_match else "",
-                        "shorturl": resolved_surl,
-                        "root": "1",
-                    }
                     list_resp = await client.get(
                         f"https://{final_host}/share/list",
-                        params=params,
-                        headers=_terabox_headers(final_url),
+                        params={
+                            "app_id": "250528",
+                            "web": "1",
+                            "channel": "dubox",
+                            "clienttype": "0",
+                            "jsToken": js_token,
+                            "dp-logid": logid_match.group(1) if logid_match else "",
+                            "shorturl": resolved_surl,
+                            "root": "1",
+                        },
+                        headers=_terabox_headers(final_url, ajax=True),
                     )
                     if list_resp.status_code == 200:
                         payload = list_resp.json()
-                        if payload.get("errno", -1) == 0 and payload.get("list"):
+                        errno = payload.get("errno")
+                        code = payload.get("code")
+                        if errno == 0 and payload.get("list"):
                             item = payload["list"][0]
                             if str(item.get("isdir", "0")) == "1":
                                 raise RuntimeError("TeraBox folder links aren't supported yet. Send a single video link.")
-                            dlink = item.get("dlink")
+                            dlink = (item.get("dlink") or "").strip()
                             if dlink:
-                                return {
-                                    "title": item.get("server_filename") or "terabox_video.mp4",
-                                    "dlink": dlink,
-                                    "size": int(item.get("size") or 0),
-                                    "duration": None,
-                                    "is_carousel": False,
-                                    "item_count": 1,
-                                }
+                                return _terabox_result_from_item(item, dlink, referer=final_url)
                             errors.append(f"{final_host}:share_list_no_dlink")
                         else:
-                            errors.append(f"{final_host}:share_list_errno={payload.get('errno')}")
+                            err_tag = f"errno={errno}" if errno is not None else f"code={code}"
+                            errors.append(f"{final_host}:share_list_{err_tag}")
                     else:
                         errors.append(f"{final_host}:share_list_http={list_resp.status_code}")
                 else:
                     errors.append(f"{final_host}:no_jsToken(http={page_resp.status_code})")
 
-                # 2) Fallback: try /api/shorturlinfo without jsToken
-                info_resp = await client.get(
-                    f"https://{final_host}/api/shorturlinfo",
-                    params={
-                        "app_id": "250528",
-                        "shorturl": f"1{resolved_surl}",
-                        "root": "1",
-                    },
-                    headers=_terabox_headers(final_url),
-                )
-                if info_resp.status_code == 200:
-                    info_payload = info_resp.json()
-                    if info_payload.get("errno", -1) == 0 and info_payload.get("list"):
-                        item = info_payload["list"][0]
-                        if str(item.get("isdir", "0")) == "1":
-                            raise RuntimeError("TeraBox folder links aren't supported yet. Send a single video link.")
-                        dlink = item.get("dlink")
-                        if dlink:
-                            return {
-                                "title": item.get("server_filename") or "terabox_video.mp4",
-                                "dlink": dlink,
-                                "size": int(item.get("size") or 0),
-                                "duration": None,
-                                "is_carousel": False,
-                                "item_count": 1,
-                            }
-                        errors.append(f"{final_host}:shorturlinfo_no_dlink")
-                    else:
-                        errors.append(f"{final_host}:shorturlinfo_errno={info_payload.get('errno')}")
+                # 2) Query /api/shorturlinfo (works even when /share/list returns code=460020)
+                info_payload: Optional[dict[str, Any]] = None
+                for short_val in (f"1{resolved_surl}", resolved_surl):
+                    info_resp = await client.get(
+                        f"https://{final_host}/api/shorturlinfo",
+                        params={
+                            "app_id": "250528",
+                            "shorturl": short_val,
+                            "root": "1",
+                        },
+                        headers=_terabox_headers(final_url, ajax=True),
+                    )
+                    if info_resp.status_code == 200:
+                        candidate_payload = info_resp.json()
+                        if candidate_payload.get("errno", -1) == 0 and candidate_payload.get("list"):
+                            info_payload = candidate_payload
+                            break
+                        errors.append(f"{final_host}:shorturlinfo_errno={candidate_payload.get('errno')}")
+
+                if not info_payload:
+                    continue
+
+                item = info_payload["list"][0]
+                if str(item.get("isdir", "0")) == "1":
+                    raise RuntimeError("TeraBox folder links aren't supported yet. Send a single video link.")
+
+                dlink = (item.get("dlink") or "").strip()
+                if dlink:
+                    return _terabox_result_from_item(item, dlink, referer=final_url)
+
+                # 3) Fallback: /share/streaming HLS M3U8 (works even without dlink or ndus)
+                shareid = info_payload.get("shareid")
+                uk = info_payload.get("uk")
+                sign = info_payload.get("sign")
+                timestamp = info_payload.get("timestamp")
+                fid = item.get("fs_id")
+                if js_token and shareid and uk and sign and timestamp and fid:
+                    last_stream_err = "none"
+                    for stream_type in ("M3U8_AUTO_1080", "M3U8_AUTO_720", "M3U8_AUTO_480", "M3U8_AUTO_360"):
+                        stream_resp = await client.get(
+                            f"https://{final_host}/share/streaming",
+                            params={
+                                "app_id": "250528",
+                                "web": "1",
+                                "channel": "dubox",
+                                "clienttype": "0",
+                                "jsToken": js_token,
+                                "uk": uk,
+                                "shareid": shareid,
+                                "type": stream_type,
+                                "fid": fid,
+                                "sign": sign,
+                                "timestamp": timestamp,
+                                "isplayer": "1",
+                                "check_blue": "1",
+                                "adToken": "",
+                            },
+                            headers=_terabox_headers(final_url),
+                        )
+                        text = stream_resp.text.strip()
+                        if stream_resp.status_code == 200 and text.startswith("#EXTM3U"):
+                            has_seg = any(
+                                ln.strip() and not ln.strip().startswith("#")
+                                for ln in text.splitlines()
+                            )
+                            if has_seg:
+                                return _terabox_result_from_item(
+                                    item,
+                                    dlink="",
+                                    mode="hls",
+                                    m3u8_content=text,
+                                    referer=final_url,
+                                )
+                        else:
+                            last_stream_err = f"{stream_type}:{text[:40]}"
+                    errors.append(f"{final_host}:stream_fail({last_stream_err})")
+                else:
+                    errors.append(f"{final_host}:missing_stream_params")
             except RuntimeError:
                 raise
             except Exception as exc:
                 errors.append(f"{host}:{type(exc).__name__}")
 
-    summary = ", ".join(errors[:4]) or "unknown"
+    summary = ", ".join(errors[:5]) or "unknown"
     raise RuntimeError(
         f"TeraBox resolution failed (cookie={has_cookie}; {summary})."
     )
+
+
+async def _download_terabox_hls(
+    m3u8_content: str,
+    referer: str,
+    target_dir: Path,
+    out_path: Path,
+    progress_callback: Any,
+) -> list[Path]:
+    """Download HLS .ts segments safely within MAX_FILE_SIZE_BYTES and remux to MP4."""
+    import httpx
+    from urllib.parse import urljoin
+
+    seg_urls = [
+        urljoin(referer, ln.strip())
+        for ln in m3u8_content.splitlines()
+        if ln.strip() and not ln.strip().startswith("#")
+    ]
+    if not seg_urls:
+        raise RuntimeError("TeraBox HLS playlist contained no playable video segments.")
+
+    seg_files: list[Path] = []
+    downloaded = 0
+    total_segs = len(seg_urls)
+    headers = _terabox_headers(referer or "https://www.1024tera.com/")
+
+    async with httpx.AsyncClient(timeout=120, follow_redirects=True, headers=headers) as client:
+        for idx, seg_url in enumerate(seg_urls, start=1):
+            if not is_safe_public_url(seg_url):
+                raise RuntimeError("TeraBox returned an unsafe segment URL.")
+            seg_path = target_dir / f"seg_{idx:04d}.ts"
+            async with client.stream("GET", seg_url) as resp:
+                resp.raise_for_status()
+                with seg_path.open("wb") as fh:
+                    async for chunk in resp.aiter_bytes(chunk_size=128 * 1024):
+                        downloaded += len(chunk)
+                        if downloaded > MAX_FILE_SIZE_BYTES:
+                            raise RuntimeError(
+                                f"TeraBox video exceeded Telegram's {MAX_FILE_SIZE_MB:.0f} MB limit."
+                            )
+                        fh.write(chunk)
+            seg_files.append(seg_path)
+            pct = idx / total_segs * 95.0
+            await progress_callback(pct, f"Segment {idx}/{total_segs} • {format_bytes(downloaded)}")
+
+    await progress_callback(97.0, "Finalizing MP4...")
+    if not out_path.suffix.lower() == ".mp4":
+        out_path = out_path.with_suffix(".mp4")
+
+    concat_list = target_dir / "concat.txt"
+    concat_list.write_text(
+        "\n".join(f"file '{p.name}'" for p in seg_files) + "\n",
+        encoding="utf-8",
+    )
+
+    if shutil.which("ffmpeg"):
+        proc = await asyncio.create_subprocess_exec(
+            "ffmpeg",
+            "-y",
+            "-loglevel",
+            "error",
+            "-f",
+            "concat",
+            "-safe",
+            "0",
+            "-i",
+            str(concat_list),
+            "-c",
+            "copy",
+            "-bsf:a",
+            "aac_adtstoasc",
+            "-movflags",
+            "+faststart",
+            str(out_path),
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        await asyncio.wait_for(proc.communicate(), timeout=120)
+        if proc.returncode != 0 or not out_path.is_file() or out_path.stat().st_size == 0:
+            # Retry plain stream copy without ADTS bitstream filter
+            proc2 = await asyncio.create_subprocess_exec(
+                "ffmpeg",
+                "-y",
+                "-loglevel",
+                "error",
+                "-f",
+                "concat",
+                "-safe",
+                "0",
+                "-i",
+                str(concat_list),
+                "-c",
+                "copy",
+                "-movflags",
+                "+faststart",
+                str(out_path),
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            await asyncio.wait_for(proc2.communicate(), timeout=120)
+
+    if not out_path.is_file() or out_path.stat().st_size == 0:
+        # Last resort: raw MPEG-TS concat
+        out_path = out_path.with_suffix(".ts")
+        with out_path.open("wb") as out_fh:
+            for p in seg_files:
+                out_fh.write(p.read_bytes())
+
+    for p in seg_files:
+        p.unlink(missing_ok=True)
+    concat_list.unlink(missing_ok=True)
+
+    await progress_callback(100.0, format_bytes(out_path.stat().st_size))
+    return [out_path]
 
 
 async def download_terabox_media(
@@ -790,10 +1023,22 @@ async def download_terabox_media(
     target_dir: Path,
     progress_callback: Any,
 ) -> list[Path]:
-    """Stream direct file from resolved TeraBox link with 50 MB size guard."""
+    """Download resolved TeraBox media (direct dlink or HLS M3U8) with 50 MB size guard."""
     import httpx
 
     info = await resolve_terabox_media(url)
+    safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", info["title"])[:80].strip("_") or "terabox_video.mp4"
+    out_path = target_dir / safe_name
+
+    if info.get("mode") == "hls" and info.get("m3u8_content"):
+        return await _download_terabox_hls(
+            m3u8_content=info["m3u8_content"],
+            referer=info.get("referer") or "https://www.1024tera.com/",
+            target_dir=target_dir,
+            out_path=out_path,
+            progress_callback=progress_callback,
+        )
+
     dlink = info["dlink"]
     if not is_safe_public_url(dlink):
         raise RuntimeError("TeraBox returned an unsafe or invalid download URL.")
@@ -804,12 +1049,11 @@ async def download_terabox_media(
             f"TeraBox file is {format_bytes(declared_size)}, exceeding Telegram's {MAX_FILE_SIZE_MB:.0f} MB limit."
         )
 
-    safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", info["title"])[:80].strip("_") or "terabox_video.mp4"
-    out_path = target_dir / safe_name
-
-    headers = _terabox_headers("https://www.terabox.com/")
+    referer = info.get("referer") or "https://www.terabox.com/"
+    headers = _terabox_headers(referer)
     downloaded = 0
     async with httpx.AsyncClient(timeout=120, follow_redirects=True, headers=headers) as client:
+        _apply_terabox_cookie(client, urlparse(referer).hostname or "www.terabox.com")
         async with client.stream("GET", dlink) as resp:
             resp.raise_for_status()
             total = int(resp.headers.get("Content-Length") or declared_size or 0)
