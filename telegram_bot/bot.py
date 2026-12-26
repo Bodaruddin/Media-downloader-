@@ -614,12 +614,13 @@ def _terabox_headers(referer: str) -> dict[str, str]:
             "AppleWebKit/537.36 (KHTML, like Gecko) "
             "Chrome/131.0.0.0 Safari/537.36"
         ),
-        "Accept": "application/json, text/plain, */*",
+        "Accept": "text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8",
+        "Accept-Language": "en-US,en;q=0.9",
         "Referer": referer,
     }
-    if TERABOX_COOKIE:
-        cookie = TERABOX_COOKIE if "=" in TERABOX_COOKIE else f"ndus={TERABOX_COOKIE}"
-        headers["Cookie"] = cookie
+    raw_cookie = TERABOX_COOKIE.strip().strip('"').strip("'").replace("\n", "").replace("\r", "")
+    if raw_cookie:
+        headers["Cookie"] = raw_cookie if "=" in raw_cookie else f"ndus={raw_cookie}"
     return headers
 
 
@@ -637,8 +638,22 @@ def _extract_terabox_surl(url: str) -> Optional[str]:
     return match.group(1).lstrip("1") if match else None
 
 
+def _extract_js_token(html_body: str) -> Optional[str]:
+    patterns = (
+        r"fn%28%22([A-Fa-f0-9]+)%22%29",
+        r'fn\("([A-Za-z0-9_-]{20,})"\)',
+        r"fn\('([A-Za-z0-9_-]{20,})'\)",
+        r'jsToken["\']?\s*[:=]\s*["\']([A-Za-z0-9_-]{20,})["\']',
+    )
+    for pat in patterns:
+        m = re.search(pat, html_body)
+        if m:
+            return m.group(1)
+    return None
+
+
 async def resolve_terabox_media(url: str) -> dict[str, Any]:
-    """Resolve a TeraBox share link via TERABOX_API_URL or direct share/list parsing."""
+    """Resolve a TeraBox share link via TERABOX_API_URL, /share/list, or /api/shorturlinfo."""
     import httpx
     from urllib.parse import quote
 
@@ -661,63 +676,113 @@ async def resolve_terabox_media(url: str) -> dict[str, Any]:
         size = int(data.get("size") or data.get("sizebytes") or 0)
         return {"title": filename, "dlink": dlink, "size": size, "duration": None, "is_carousel": False, "item_count": 1}
 
-    headers = _terabox_headers("https://www.terabox.com/")
-    async with httpx.AsyncClient(timeout=30, follow_redirects=True, headers=headers) as client:
-        page_resp = await client.get(url)
-        page_resp.raise_for_status()
-        final_url = str(page_resp.url)
-        html_body = page_resp.text
+    surl = _extract_terabox_surl(url)
+    candidates = [url]
+    if surl:
+        candidates.extend([
+            f"https://www.1024terabox.com/sharing/link?surl={surl}",
+            f"https://www.terabox.com/sharing/link?surl={surl}",
+            f"https://www.1024tera.com/sharing/link?surl={surl}",
+        ])
 
-        surl = _extract_terabox_surl(final_url) or _extract_terabox_surl(url)
-        js_token_match = re.search(r"fn%28%22([A-F0-9]+)%22%29", html_body) or re.search(
-            r'jsToken\s*=\s*["\']([A-Za-z0-9]+)["\']', html_body
-        )
-        logid_match = re.search(r'dp-logid["\']?\s*[:=]\s*["\']?(\d+)', html_body)
+    errors: list[str] = []
+    has_cookie = bool(TERABOX_COOKIE.strip())
 
-        if not surl or not js_token_match:
-            raise RuntimeError(
-                "TeraBox share page requires login cookie (TERABOX_COOKIE=ndus=...) or TERABOX_API_URL."
-            )
+    async with httpx.AsyncClient(timeout=30, follow_redirects=True) as client:
+        for candidate_url in candidates:
+            host = urlparse(candidate_url).hostname or "www.terabox.com"
+            try:
+                page_resp = await client.get(candidate_url, headers=_terabox_headers(f"https://{host}/"))
+                final_url = str(page_resp.url)
+                final_host = urlparse(final_url).hostname or host
+                html_body = page_resp.text
+                resolved_surl = _extract_terabox_surl(final_url) or surl
+                js_token = _extract_js_token(html_body)
+                logid_match = re.search(r'dp-logid["\']?\s*[:=]\s*["\']?(\d+)', html_body)
 
-        host = urlparse(final_url).hostname or "www.terabox.com"
-        params = {
-            "app_id": "250528",
-            "web": "1",
-            "channel": "dubox",
-            "clienttype": "0",
-            "jsToken": js_token_match.group(1),
-            "dp-logid": logid_match.group(1) if logid_match else "",
-            "shorturl": surl,
-            "root": "1",
-        }
-        list_resp = await client.get(
-            f"https://{host}/share/list",
-            params=params,
-            headers=_terabox_headers(final_url),
-        )
-        list_resp.raise_for_status()
-        payload = list_resp.json()
+                if not resolved_surl:
+                    errors.append(f"{final_host}:no_surl(http={page_resp.status_code})")
+                    continue
 
-        if payload.get("errno", -1) != 0 or not payload.get("list"):
-            raise RuntimeError(
-                f"TeraBox API errno={payload.get('errno')} (set TERABOX_COOKIE=ndus=... or TERABOX_API_URL)."
-            )
+                # 1) Try /share/list when jsToken is available
+                if js_token:
+                    params = {
+                        "app_id": "250528",
+                        "web": "1",
+                        "channel": "dubox",
+                        "clienttype": "0",
+                        "jsToken": js_token,
+                        "dp-logid": logid_match.group(1) if logid_match else "",
+                        "shorturl": resolved_surl,
+                        "root": "1",
+                    }
+                    list_resp = await client.get(
+                        f"https://{final_host}/share/list",
+                        params=params,
+                        headers=_terabox_headers(final_url),
+                    )
+                    if list_resp.status_code == 200:
+                        payload = list_resp.json()
+                        if payload.get("errno", -1) == 0 and payload.get("list"):
+                            item = payload["list"][0]
+                            if str(item.get("isdir", "0")) == "1":
+                                raise RuntimeError("TeraBox folder links aren't supported yet. Send a single video link.")
+                            dlink = item.get("dlink")
+                            if dlink:
+                                return {
+                                    "title": item.get("server_filename") or "terabox_video.mp4",
+                                    "dlink": dlink,
+                                    "size": int(item.get("size") or 0),
+                                    "duration": None,
+                                    "is_carousel": False,
+                                    "item_count": 1,
+                                }
+                            errors.append(f"{final_host}:share_list_no_dlink")
+                        else:
+                            errors.append(f"{final_host}:share_list_errno={payload.get('errno')}")
+                    else:
+                        errors.append(f"{final_host}:share_list_http={list_resp.status_code}")
+                else:
+                    errors.append(f"{final_host}:no_jsToken(http={page_resp.status_code})")
 
-        item = payload["list"][0]
-        if str(item.get("isdir", "0")) == "1":
-            raise RuntimeError("TeraBox folder links aren't supported yet. Send a single video link.")
-        dlink = item.get("dlink")
-        if not dlink:
-            raise RuntimeError("TeraBox did not return a direct download link (TERABOX_COOKIE required).")
+                # 2) Fallback: try /api/shorturlinfo without jsToken
+                info_resp = await client.get(
+                    f"https://{final_host}/api/shorturlinfo",
+                    params={
+                        "app_id": "250528",
+                        "shorturl": f"1{resolved_surl}",
+                        "root": "1",
+                    },
+                    headers=_terabox_headers(final_url),
+                )
+                if info_resp.status_code == 200:
+                    info_payload = info_resp.json()
+                    if info_payload.get("errno", -1) == 0 and info_payload.get("list"):
+                        item = info_payload["list"][0]
+                        if str(item.get("isdir", "0")) == "1":
+                            raise RuntimeError("TeraBox folder links aren't supported yet. Send a single video link.")
+                        dlink = item.get("dlink")
+                        if dlink:
+                            return {
+                                "title": item.get("server_filename") or "terabox_video.mp4",
+                                "dlink": dlink,
+                                "size": int(item.get("size") or 0),
+                                "duration": None,
+                                "is_carousel": False,
+                                "item_count": 1,
+                            }
+                        errors.append(f"{final_host}:shorturlinfo_no_dlink")
+                    else:
+                        errors.append(f"{final_host}:shorturlinfo_errno={info_payload.get('errno')}")
+            except RuntimeError:
+                raise
+            except Exception as exc:
+                errors.append(f"{host}:{type(exc).__name__}")
 
-        return {
-            "title": item.get("server_filename") or "terabox_video.mp4",
-            "dlink": dlink,
-            "size": int(item.get("size") or 0),
-            "duration": None,
-            "is_carousel": False,
-            "item_count": 1,
-        }
+    summary = ", ".join(errors[:4]) or "unknown"
+    raise RuntimeError(
+        f"TeraBox resolution failed (cookie={has_cookie}; {summary})."
+    )
 
 
 async def download_terabox_media(
