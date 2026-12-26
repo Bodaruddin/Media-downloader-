@@ -86,11 +86,40 @@ PENDING_TTL_SECONDS: int = 900  # 15 minutes
 PROGRESS_EDIT_INTERVAL: float = 1.6  # seconds between progress edits
 
 
+def inspect_cookies_file(path: Optional[str]) -> tuple[bool, bool, bool]:
+    """Return (has_netscape_rows, has_youtube_auth, has_instagram_auth)."""
+    if not path or not Path(path).is_file():
+        return (False, False, False)
+    yt_auth_names = {"LOGIN_INFO", "SAPISID", "__Secure-1PSID", "__Secure-3PSID", "SID"}
+    has_rows = False
+    yt_auth = False
+    ig_auth = False
+    try:
+        for raw_line in Path(path).read_text(encoding="utf-8", errors="ignore").splitlines():
+            line = raw_line.strip()
+            if not line:
+                continue
+            if line.startswith("#") and not line.startswith("#HttpOnly_"):
+                continue
+            cols = line.split("\t")
+            if len(cols) >= 7:
+                has_rows = True
+                domain = cols[0].lower()
+                name = cols[5]
+                if "youtube.com" in domain and name in yt_auth_names:
+                    yt_auth = True
+                if "instagram.com" in domain and name == "sessionid":
+                    ig_auth = True
+    except OSError:
+        return (False, False, False)
+    return (has_rows, yt_auth, ig_auth)
+
+
 def resolve_writable_cookies_file() -> Optional[str]:
     """Locate cookies from COOKIES_FILE, Render Secret File, or COOKIES_B64.
 
-    Copies into a writable temp file so yt-dlp never fails on read-only mounts
-    such as /etc/secrets/cookies.txt on Render.
+    Copies into a writable temp file (with LF endings) so yt-dlp never fails
+    on read-only mounts such as /etc/secrets/cookies.txt on Render.
     """
     import base64
 
@@ -98,7 +127,7 @@ def resolve_writable_cookies_file() -> Optional[str]:
 
     if COOKIES_B64:
         try:
-            decoded = base64.b64decode(COOKIES_B64)
+            decoded = base64.b64decode(COOKIES_B64).replace(b"\r\n", b"\n")
             target.write_bytes(decoded)
             return str(target)
         except Exception as exc:
@@ -107,7 +136,8 @@ def resolve_writable_cookies_file() -> Optional[str]:
     for candidate in (COOKIES_FILE, "/etc/secrets/cookies.txt", "cookies.txt"):
         if candidate and Path(candidate).is_file():
             try:
-                shutil.copyfile(candidate, target)
+                content = Path(candidate).read_bytes().replace(b"\r\n", b"\n")
+                target.write_bytes(content)
                 return str(target)
             except OSError as exc:
                 logger.warning("Could not copy cookies file %s: %s", candidate, exc)
@@ -427,10 +457,11 @@ def base_ydl_opts() -> dict[str, Any]:
         },
     }
     cookie_path = resolve_writable_cookies_file()
-    if cookie_path:
+    has_rows, yt_auth, ig_auth = inspect_cookies_file(cookie_path)
+    if cookie_path and has_rows and (yt_auth or ig_auth):
         opts["cookiefile"] = cookie_path
-    else:
-        # Try mobile/TV YouTube clients when no cookies are supplied (helps bypass basic checks)
+    if not yt_auth:
+        # Try mobile/TV YouTube clients when logged-in YouTube cookies are absent
         opts["extractor_args"] = {"youtube": {"player_client": ["android_vr", "tv", "web"]}}
     if PROXY_URL:
         opts["proxy"] = PROXY_URL
@@ -1078,12 +1109,25 @@ def main() -> None:
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_link))
     app.add_error_handler(handle_error)
 
+    cookie_path = resolve_writable_cookies_file()
+    has_rows, yt_auth, ig_auth = inspect_cookies_file(cookie_path)
     logger.info(
-        "Bot started | daily_limit=%d | max_mb=%.1f | admins=%s",
+        "Bot started | daily_limit=%d | max_mb=%.1f | admins=%s | cookies=%s | yt_auth=%s | ig_auth=%s",
         DAILY_LIMIT,
         MAX_FILE_SIZE_MB,
         sorted(ADMIN_IDS),
+        bool(cookie_path and has_rows),
+        yt_auth,
+        ig_auth,
     )
+    if cookie_path and not yt_auth:
+        logger.warning(
+            "cookies.txt found, but missing logged-in YouTube cookies (LOGIN_INFO/SAPISID/__Secure-1PSID)."
+        )
+    if cookie_path and not ig_auth:
+        logger.warning(
+            "cookies.txt found, but missing logged-in Instagram cookie (sessionid)."
+        )
     app.run_polling(allowed_updates=Update.ALL_TYPES, drop_pending_updates=True)
 
 
