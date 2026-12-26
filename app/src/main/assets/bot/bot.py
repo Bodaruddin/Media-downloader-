@@ -397,35 +397,46 @@ def prune_pending_requests() -> None:
         PENDING_REQUESTS.pop(key, None)
 
 
-def friendly_error_message(exc: Exception) -> str:
+def friendly_error_message(exc: Exception, is_admin: bool = False) -> str:
     """Convert raw yt-dlp exceptions into clear user-facing explanations."""
     raw = str(exc).lower()
     if "private" in raw or "this video is private" in raw:
-        return "🔒 This media is private. Only public posts can be downloaded."
-    if "age" in raw or "sign in to confirm your age" in raw:
-        return "🔞 This video is age-restricted and requires authenticated cookies."
-    if "geo" in raw or "not available in your country" in raw:
-        return "🌍 This content is geo-blocked in the bot server's region."
-    if "not a bot" in raw or "confirm you're not a bot" in raw:
-        return (
+        msg = "🔒 This media is private. Only public posts can be downloaded."
+    elif "age" in raw or "sign in to confirm your age" in raw:
+        msg = "🔞 This video is age-restricted and requires authenticated cookies."
+    elif "geo" in raw or "not available in your country" in raw:
+        msg = "🌍 This content is geo-blocked in the bot server's region."
+    elif "not a bot" in raw or "confirm you're not a bot" in raw:
+        msg = (
             "🤖 YouTube blocked this server's IP with a bot check.\n\n"
             "Fix: export cookies.txt from a logged-in browser and upload it in "
-            "Render → Environment → Secret Files as cookies.txt, then redeploy. "
-            "(TikTok, X, and Reddit links usually work without cookies.)"
+            "Render → Environment → Secret Files as cookies.txt, then redeploy."
         )
-    if "login" in raw or "cookies" in raw or "requested content is not available" in raw:
-        return "🔐 This platform requires login cookies to access this post. Add cookies.txt in Render → Secret Files."
-    if "live event" in raw or "is live" in raw:
-        return "📡 Live streams cannot be downloaded while broadcasting."
-    if "unsupported url" in raw:
-        return "⚠️ This link isn't supported. Try YouTube, Instagram, TikTok, X, Facebook, or Reddit."
-    if "ffmpeg" in raw:
-        return "🛠️ FFmpeg is missing on the server, so video/MP3 conversion failed."
-    if "429" in raw or "too many requests" in raw:
-        return "⏳ Rate-limited by the source platform. Please try again in a minute."
-    if "removed" in raw or "deleted" in raw or "404" in raw:
-        return "🗑️ This media was deleted or is no longer available."
-    return "❌ Download failed. Please verify the link is public and try again."
+    elif "mozilla" in raw or "netscape" in raw or "cookiejar" in raw or "loaderror" in raw:
+        msg = "🍪 Your cookies.txt format is invalid (must be tab-separated Netscape format). Re-export it directly without editing."
+    elif "javascript runtime" in raw or "deno" in raw or "ejs" in raw or "nsig" in raw or "signature" in raw:
+        msg = "⚙️ YouTube challenge solver failed. Redeploy using the updated Dockerfile (includes Deno + yt-dlp[default])."
+    elif "requested format is not available" in raw or "no video formats" in raw or "page needs to be reloaded" in raw:
+        msg = "🎬 YouTube didn't return playable formats (often caused by expired cookies or an IP check). Try refreshing cookies.txt."
+    elif "login" in raw or "cookies" in raw or "requested content is not available" in raw:
+        msg = "🔐 This platform requires login cookies to access this post. Add cookies.txt in Render → Secret Files."
+    elif "live event" in raw or "is live" in raw:
+        msg = "📡 Live streams cannot be downloaded while broadcasting."
+    elif "unsupported url" in raw:
+        msg = "⚠️ This link isn't supported. Try YouTube, Instagram, TikTok, X, Facebook, or Reddit."
+    elif "ffmpeg" in raw:
+        msg = "🛠️ FFmpeg is missing on the server, so video/MP3 conversion failed."
+    elif "429" in raw or "too many requests" in raw:
+        msg = "⏳ Rate-limited by the source platform. Please try again in a minute."
+    elif "removed" in raw or "deleted" in raw or "404" in raw:
+        msg = "🗑️ This media was deleted or is no longer available."
+    else:
+        msg = "❌ Download failed. Please verify the link is public and try again."
+
+    if is_admin:
+        detail = str(exc).strip().replace("\n", " ")[:220]
+        return f"{msg}\n\n<b>Admin debug:</b> <code>{html.escape(detail)}</code>"
+    return msg
 
 
 def cleanup_temp_dir(path: Path) -> None:
@@ -935,7 +946,10 @@ async def handle_link(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         info = await extract_media_info(url)
     except Exception as exc:
         logger.warning("Metadata error for %s: %s", url, exc)
-        await status.edit_text(friendly_error_message(exc))
+        await status.edit_text(
+            friendly_error_message(exc, is_admin=user.id in ADMIN_IDS),
+            parse_mode=ParseMode.HTML,
+        )
         return
 
     prune_pending_requests()
@@ -1047,7 +1061,10 @@ async def handle_quality_callback(update: Update, context: ContextTypes.DEFAULT_
     except Exception as exc:
         logger.exception("Download/upload failed for user=%s url=%s", user.id, req.url)
         try:
-            await query.edit_message_text(friendly_error_message(exc))
+            await query.edit_message_text(
+                friendly_error_message(exc, is_admin=user.id in ADMIN_IDS),
+                parse_mode=ParseMode.HTML,
+            )
         except TelegramError:
             pass
     finally:
