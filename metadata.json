@@ -1,0 +1,6 @@
+{
+  "name": "BotForge",
+  "description": "Studio & preview companion for a production Python Telegram media downloader bot powered by python-telegram-bot v21+ and yt-dlp.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
