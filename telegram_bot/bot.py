@@ -414,8 +414,8 @@ def friendly_error_message(exc: Exception, is_admin: bool = False) -> str:
         )
     elif "mozilla" in raw or "netscape" in raw or "cookiejar" in raw or "loaderror" in raw:
         msg = "🍪 Your cookies.txt format is invalid (must be tab-separated Netscape format). Re-export it directly without editing."
-    elif "javascript runtime" in raw or "deno" in raw or "ejs" in raw or "nsig" in raw or "signature" in raw:
-        msg = "⚙️ YouTube challenge solver failed. Redeploy using the updated Dockerfile (includes Deno + yt-dlp[default])."
+    elif "no player url" in raw or "javascript runtime" in raw or "deno" in raw or "ejs" in raw or "nsig" in raw or "signature" in raw:
+        msg = "⚙️ YouTube player extraction failed. Redeploy using the updated Dockerfile (latest yt-dlp + Deno)."
     elif "requested format is not available" in raw or "no video formats" in raw or "page needs to be reloaded" in raw:
         msg = "🎬 YouTube didn't return playable formats (often caused by expired cookies or an IP check). Try refreshing cookies.txt."
     elif "login" in raw or "cookies" in raw or "requested content is not available" in raw:
@@ -471,12 +471,39 @@ def base_ydl_opts() -> dict[str, Any]:
     has_rows, yt_auth, ig_auth = inspect_cookies_file(cookie_path)
     if cookie_path and has_rows and (yt_auth or ig_auth):
         opts["cookiefile"] = cookie_path
-    if not yt_auth:
-        # Try mobile/TV YouTube clients when logged-in YouTube cookies are absent
-        opts["extractor_args"] = {"youtube": {"player_client": ["android_vr", "tv", "web"]}}
     if PROXY_URL:
         opts["proxy"] = PROXY_URL
     return opts
+
+
+YOUTUBE_CLIENT_STRATEGIES: list[Optional[list[str]]] = [
+    None,                      # Use yt-dlp built-in default YouTube clients first
+    ["web_safari", "mweb"],    # Fallback 1: Safari / mobile web clients
+    ["ios", "android"],        # Fallback 2: native mobile clients
+    ["web_embedded"],          # Fallback 3: embedded web player
+]
+
+
+def _is_youtube_url(url: str) -> bool:
+    host = (urlparse(url).hostname or "").lower()
+    return "youtube.com" in host or "youtu.be" in host
+
+
+def _is_retryable_yt_error(exc: Exception) -> bool:
+    low = str(exc).lower()
+    return any(
+        token in low
+        for token in (
+            "no player url",
+            "not a bot",
+            "requested format is not available",
+            "no video formats",
+            "page needs to be reloaded",
+            "nsig",
+            "signature",
+            "sign in to confirm",
+        )
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -531,27 +558,41 @@ async def extract_media_info(url: str) -> dict[str, Any]:
     """Fetch metadata without downloading media files."""
 
     def _inspect() -> dict[str, Any]:
-        opts = base_ydl_opts()
-        opts["extract_flat"] = False
-        with yt_dlp.YoutubeDL(opts) as ydl:
-            info = ydl.extract_info(url, download=False)
-            if not info:
-                raise ValueError("No media metadata returned")
-            entries = info.get("entries")
-            if entries is not None:
-                items = [e for e in entries if e]
-                return {
-                    "title": info.get("title") or "Instagram Carousel",
-                    "duration": None,
-                    "is_carousel": len(items) > 1,
-                    "item_count": max(1, len(items)),
-                }
-            return {
-                "title": info.get("title") or "Untitled Media",
-                "duration": info.get("duration"),
-                "is_carousel": False,
-                "item_count": 1,
-            }
+        strategies = YOUTUBE_CLIENT_STRATEGIES if _is_youtube_url(url) else [None]
+        last_exc: Optional[Exception] = None
+        for clients in strategies:
+            opts = base_ydl_opts()
+            opts["extract_flat"] = False
+            if clients is not None:
+                opts["extractor_args"] = {"youtube": {"player_client": clients}}
+            try:
+                with yt_dlp.YoutubeDL(opts) as ydl:
+                    info = ydl.extract_info(url, download=False)
+                    if not info:
+                        raise ValueError("No media metadata returned")
+                    entries = info.get("entries")
+                    if entries is not None:
+                        items = [e for e in entries if e]
+                        return {
+                            "title": info.get("title") or "Instagram Carousel",
+                            "duration": None,
+                            "is_carousel": len(items) > 1,
+                            "item_count": max(1, len(items)),
+                        }
+                    return {
+                        "title": info.get("title") or "Untitled Media",
+                        "duration": info.get("duration"),
+                        "is_carousel": False,
+                        "item_count": 1,
+                    }
+            except yt_dlp.utils.DownloadError as exc:
+                last_exc = exc
+                if _is_youtube_url(url) and _is_retryable_yt_error(exc):
+                    logger.warning("YouTube inspect failed with clients=%s; trying next fallback", clients or "default")
+                    continue
+                raise exc
+        assert last_exc is not None
+        raise last_exc
 
     try:
         return await asyncio.to_thread(_inspect)
@@ -678,8 +719,25 @@ async def download_media(
 
         opts["progress_hooks"] = [hook]
 
-        with yt_dlp.YoutubeDL(opts) as ydl:
-            ydl.extract_info(url, download=True)
+        strategies = YOUTUBE_CLIENT_STRATEGIES if _is_youtube_url(url) else [None]
+        last_exc: Optional[Exception] = None
+        for clients in strategies:
+            attempt_opts = dict(opts)
+            if clients is not None:
+                attempt_opts["extractor_args"] = {"youtube": {"player_client": clients}}
+            try:
+                with yt_dlp.YoutubeDL(attempt_opts) as ydl:
+                    ydl.extract_info(url, download=True)
+                last_exc = None
+                break
+            except yt_dlp.utils.DownloadError as exc:
+                last_exc = exc
+                if _is_youtube_url(url) and _is_retryable_yt_error(exc):
+                    logger.warning("YouTube download failed with clients=%s; trying next fallback", clients or "default")
+                    continue
+                raise exc
+        if last_exc is not None:
+            raise last_exc
 
         downloaded_files = sorted(
             p for p in target_dir.rglob("*")
