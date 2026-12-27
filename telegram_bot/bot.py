@@ -18,8 +18,11 @@ Features:
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import hmac
 import html
 import ipaddress
+import json
 import logging
 import os
 import re
@@ -30,9 +33,12 @@ import sqlite3
 import tempfile
 import threading
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Optional
 from urllib.parse import urlparse
@@ -44,7 +50,9 @@ from telegram import (
     InlineKeyboardMarkup,
     InputMediaPhoto,
     InputMediaVideo,
+    LabeledPrice,
     Update,
+    WebAppInfo,
 )
 from telegram.constants import ChatAction, ParseMode
 from telegram.error import BadRequest, Forbidden, RetryAfter, TelegramError
@@ -54,6 +62,7 @@ from telegram.ext import (
     CommandHandler,
     ContextTypes,
     MessageHandler,
+    PreCheckoutQueryHandler,
     filters,
 )
 
@@ -287,6 +296,27 @@ REQUIRED_CHANNEL_LINK_ENV: str = os.getenv("REQUIRED_CHANNEL_LINK", "").strip()
 BOT_BRAND_NAME: str = os.getenv("BOT_BRAND_NAME", "Drop2link").strip() or "Drop2link"
 SUPPORT_USERNAME: str = os.getenv("SUPPORT_USERNAME", "").strip()
 
+# Monetization environment variables (all optional — zero dead buttons when unset)
+PUBLIC_BASE_URL: str = (
+    os.getenv("PUBLIC_BASE_URL", "").strip() or os.getenv("RENDER_EXTERNAL_URL", "").strip()
+).rstrip("/")
+CRYPTO_PAY_TOKEN: str = os.getenv("CRYPTO_PAY_TOKEN", "").strip()
+CRYPTO_PAY_TESTNET: bool = os.getenv("CRYPTO_PAY_TESTNET", "false").lower() == "true"
+CRYPTO_PAY_ASSETS: str = os.getenv("CRYPTO_PAY_ASSETS", "USDT,TON,BTC").strip() or "USDT,TON,BTC"
+ADSGRAM_BLOCK_ID: str = os.getenv("ADSGRAM_BLOCK_ID", "").strip()
+ADSGRAM_SECRET: str = os.getenv("ADSGRAM_SECRET", "").strip()
+MONETAG_ZONE_ID: str = os.getenv("MONETAG_ZONE_ID", "").strip()
+SHORTENER_API_URL: str = os.getenv("SHORTENER_API_URL", "").strip()
+SHORTENER_API_KEY: str = os.getenv("SHORTENER_API_KEY", "").strip()
+BOT_USERNAME_CACHE: str = ""
+
+DEFAULT_CREDIT_PACKS: list[dict[str, Any]] = [
+    {"id": "pack_10", "credits": 10, "stars": 15, "usd": 0.50, "label": "Starter"},
+    {"id": "pack_30", "credits": 30, "stars": 35, "usd": 1.20, "label": "Popular"},
+    {"id": "pack_100", "credits": 100, "stars": 99, "usd": 3.00, "label": "Pro"},
+    {"id": "pack_300", "credits": 300, "stars": 249, "usd": 7.50, "label": "Mega"},
+]
+
 
 def _parse_channel_input(raw_text: str) -> tuple[Optional[str], str]:
     """Parse '@channel', 'https://t.me/channel', or '-1001234567890 [invite_link]'."""
@@ -375,6 +405,30 @@ class StatsDB:
                     reward_credits INTEGER NOT NULL,
                     created_at TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS payments (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    user_id INTEGER NOT NULL,
+                    provider TEXT NOT NULL,
+                    invoice_id TEXT NOT NULL,
+                    pack_id TEXT NOT NULL,
+                    credits INTEGER NOT NULL,
+                    amount TEXT NOT NULL,
+                    currency TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    paid_at TEXT,
+                    UNIQUE(provider, invoice_id)
+                );
+                CREATE TABLE IF NOT EXISTS ad_sessions (
+                    token TEXT PRIMARY KEY,
+                    user_id INTEGER NOT NULL,
+                    kind TEXT NOT NULL,
+                    reward_credits INTEGER NOT NULL,
+                    created_at INTEGER NOT NULL,
+                    expires_at INTEGER NOT NULL,
+                    claimed INTEGER NOT NULL DEFAULT 0,
+                    claimed_at TEXT
+                );
                 """
             )
             # Backward-compatible migrations for existing databases
@@ -419,6 +473,15 @@ class StatsDB:
                 "referral_reward": str(DEFAULT_REFERRAL_REWARD),
                 "required_channel": env_channel,
                 "required_channel_link": env_link,
+                "stars_enabled": "1",
+                "crypto_enabled": "1",
+                "ad_reward_credits": "1",
+                "ad_daily_limit": "5",
+                "sponsor_enabled": "0",
+                "sponsor_text": "",
+                "sponsor_btn_label": "",
+                "sponsor_btn_url": "",
+                "credit_packs": json.dumps(DEFAULT_CREDIT_PACKS),
             }
             for key, value in defaults.items():
                 conn.execute(
@@ -816,6 +879,274 @@ class StatsDB:
                     "today_downloads": int(today_dl),
                     "total_referrals": int(total_refs),
                     "top_platforms": [(r["platform"], r["cnt"]) for r in top_platforms],
+                }
+
+        return await asyncio.to_thread(_op)
+
+    # -- Monetization DB helpers (payments, ad_sessions, sponsor) --
+    async def record_stars_payment(
+        self,
+        user_id: int,
+        charge_id: str,
+        pack_id: str,
+        credits: int,
+        stars_amount: int,
+    ) -> Optional[int]:
+        """Atomically record a Stars payment and grant credits (idempotent). Returns new balance or None if duplicate."""
+        def _op() -> Optional[int]:
+            now = self._now()
+            with self._connect() as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                existing = conn.execute(
+                    "SELECT 1 FROM payments WHERE provider = 'stars' AND invoice_id = ?",
+                    (charge_id,),
+                ).fetchone()
+                if existing:
+                    return None
+                conn.execute(
+                    """
+                    INSERT INTO payments (user_id, provider, invoice_id, pack_id, credits, amount, currency, status, created_at, paid_at)
+                    VALUES (?, 'stars', ?, ?, ?, ?, 'XTR', 'paid', ?, ?)
+                    """,
+                    (user_id, charge_id, pack_id, int(credits), str(int(stars_amount)), now, now),
+                )
+                conn.execute(
+                    """
+                    UPDATE users
+                    SET credits = credits + ?,
+                        last_seen = ?
+                    WHERE user_id = ?
+                    """,
+                    (int(credits), now, user_id),
+                )
+                row = conn.execute("SELECT credits FROM users WHERE user_id = ?", (user_id,)).fetchone()
+                return int(row["credits"]) if row else int(credits)
+
+        return await asyncio.to_thread(_op)
+
+    async def create_pending_crypto_payment(
+        self,
+        user_id: int,
+        invoice_id: str,
+        pack_id: str,
+        credits: int,
+        usd_amount: float,
+    ) -> None:
+        def _op() -> None:
+            now = self._now()
+            with self._connect() as conn:
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO payments (user_id, provider, invoice_id, pack_id, credits, amount, currency, status, created_at)
+                    VALUES (?, 'crypto_pay', ?, ?, ?, ?, 'USD', 'pending', ?)
+                    """,
+                    (user_id, str(invoice_id), pack_id, int(credits), f"{usd_amount:.2f}", now),
+                )
+
+        await asyncio.to_thread(_op)
+
+    async def get_payment_record(self, provider: str, invoice_id: str) -> Optional[dict[str, Any]]:
+        def _op() -> Optional[dict[str, Any]]:
+            with self._connect() as conn:
+                row = conn.execute(
+                    "SELECT * FROM payments WHERE provider = ? AND invoice_id = ?",
+                    (provider, str(invoice_id)),
+                ).fetchone()
+                return dict(row) if row else None
+
+        return await asyncio.to_thread(_op)
+
+    async def mark_crypto_payment_paid(
+        self, invoice_id: str, user_id: int
+    ) -> tuple[bool, int, int]:
+        """Atomically mark a pending crypto invoice paid and grant credits.
+        Returns (newly_paid, credits_added, new_balance)."""
+        def _op() -> tuple[bool, int, int]:
+            now = self._now()
+            with self._connect() as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                row = conn.execute(
+                    "SELECT * FROM payments WHERE provider = 'crypto_pay' AND invoice_id = ?",
+                    (str(invoice_id),),
+                ).fetchone()
+                if not row or int(row["user_id"]) != int(user_id):
+                    return False, 0, 0
+                if row["status"] == "paid":
+                    u = conn.execute("SELECT credits FROM users WHERE user_id = ?", (user_id,)).fetchone()
+                    return False, int(row["credits"]), int(u["credits"]) if u else 0
+                credits_added = int(row["credits"])
+                conn.execute(
+                    "UPDATE payments SET status = 'paid', paid_at = ? WHERE provider = 'crypto_pay' AND invoice_id = ?",
+                    (now, str(invoice_id)),
+                )
+                conn.execute(
+                    "UPDATE users SET credits = credits + ?, last_seen = ? WHERE user_id = ?",
+                    (credits_added, now, user_id),
+                )
+                u = conn.execute("SELECT credits FROM users WHERE user_id = ?", (user_id,)).fetchone()
+                return True, credits_added, int(u["credits"]) if u else credits_added
+
+        return await asyncio.to_thread(_op)
+
+    async def get_recent_payments(self, limit: int = 10) -> list[dict[str, Any]]:
+        def _op() -> list[dict[str, Any]]:
+            with self._connect() as conn:
+                rows = conn.execute(
+                    """
+                    SELECT user_id, provider, invoice_id, pack_id, credits, amount, currency, status, created_at, paid_at
+                    FROM payments
+                    ORDER BY id DESC
+                    LIMIT ?
+                    """,
+                    (limit,),
+                ).fetchall()
+                return [dict(r) for r in rows]
+
+        return await asyncio.to_thread(_op)
+
+    def _count_ad_rewards_today_sync(self, conn: sqlite3.Connection, user_id: int) -> int:
+        day_start = f"{self._today()}T00:00:00"
+        row = conn.execute(
+            """
+            SELECT COUNT(*) FROM ad_sessions
+            WHERE user_id = ? AND claimed = 1 AND claimed_at >= ?
+            """,
+            (user_id, day_start),
+        ).fetchone()
+        return int(row[0]) if row else 0
+
+    async def get_user_ad_rewards_today(self, user_id: int) -> int:
+        def _op() -> int:
+            with self._connect() as conn:
+                return self._count_ad_rewards_today_sync(conn, user_id)
+
+        return await asyncio.to_thread(_op)
+
+    async def create_ad_session(
+        self, user_id: int, kind: str, reward_credits: int, ttl_seconds: int = 900
+    ) -> Optional[str]:
+        """Create a single-use ad reward session token if user is below daily cap."""
+        def _op() -> Optional[str]:
+            now_ep = int(time.time())
+            token = secrets.token_urlsafe(18)
+            with self._connect() as conn:
+                daily_limit = max(0, int(self._get_setting_sync(conn, "ad_daily_limit", "5") or "5"))
+                used_today = self._count_ad_rewards_today_sync(conn, user_id)
+                if daily_limit <= 0 or used_today >= daily_limit:
+                    return None
+                conn.execute(
+                    """
+                    INSERT INTO ad_sessions (token, user_id, kind, reward_credits, created_at, expires_at, claimed)
+                    VALUES (?, ?, ?, ?, ?, ?, 0)
+                    """,
+                    (token, user_id, kind, max(1, int(reward_credits)), now_ep, now_ep + ttl_seconds),
+                )
+                return token
+
+        return await asyncio.to_thread(_op)
+
+    def claim_ad_session_sync(
+        self, token: str, expected_user_id: Optional[int] = None, expected_kind: Optional[str] = None
+    ) -> tuple[bool, str, int, int, int]:
+        """Atomically verify & claim an ad session.
+        Returns (ok, reason, user_id, reward_credits, new_balance)."""
+        now_ep = int(time.time())
+        now_iso = self._now()
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("SELECT * FROM ad_sessions WHERE token = ?", (token,)).fetchone()
+            if not row:
+                return False, "invalid", 0, 0, 0
+            uid = int(row["user_id"])
+            if expected_user_id is not None and uid != int(expected_user_id):
+                return False, "user_mismatch", uid, 0, 0
+            if expected_kind is not None and str(row["kind"]) != expected_kind:
+                return False, "invalid_kind", uid, 0, 0
+            if int(row["claimed"]) == 1:
+                return False, "already_claimed", uid, 0, 0
+            if int(row["expires_at"]) < now_ep:
+                return False, "expired", uid, 0, 0
+            daily_limit = max(0, int(self._get_setting_sync(conn, "ad_daily_limit", "5") or "5"))
+            used_today = self._count_ad_rewards_today_sync(conn, uid)
+            if used_today >= daily_limit:
+                return False, "daily_limit", uid, 0, 0
+            reward = int(row["reward_credits"])
+            conn.execute(
+                "UPDATE ad_sessions SET claimed = 1, claimed_at = ? WHERE token = ?",
+                (now_iso, token),
+            )
+            conn.execute(
+                """
+                UPDATE users
+                SET credits = credits + ?,
+                    earned_credits = earned_credits + ?,
+                    last_seen = ?
+                WHERE user_id = ?
+                """,
+                (reward, reward, now_iso, uid),
+            )
+            u = conn.execute("SELECT credits FROM users WHERE user_id = ?", (uid,)).fetchone()
+            return True, "ok", uid, reward, int(u["credits"]) if u else reward
+
+    def grant_s2s_ad_reward_sync(self, user_id: int) -> tuple[bool, str, int, int]:
+        """Grant reward for verified AdsGram S2S callback."""
+        now_ep = int(time.time())
+        now_iso = self._now()
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            u = conn.execute("SELECT credits FROM users WHERE user_id = ?", (user_id,)).fetchone()
+            if not u:
+                return False, "user_not_found", 0, 0
+            daily_limit = max(0, int(self._get_setting_sync(conn, "ad_daily_limit", "5") or "5"))
+            used_today = self._count_ad_rewards_today_sync(conn, user_id)
+            if used_today >= daily_limit:
+                return False, "daily_limit", 0, int(u["credits"])
+            reward = max(1, int(self._get_setting_sync(conn, "ad_reward_credits", "1") or "1"))
+            token = f"s2s_{secrets.token_urlsafe(12)}"
+            conn.execute(
+                """
+                INSERT INTO ad_sessions (token, user_id, kind, reward_credits, created_at, expires_at, claimed, claimed_at)
+                VALUES (?, ?, 's2s', ?, ?, ?, 1, ?)
+                """,
+                (token, user_id, reward, now_ep, now_ep, now_iso),
+            )
+            conn.execute(
+                """
+                UPDATE users
+                SET credits = credits + ?,
+                    earned_credits = earned_credits + ?,
+                    last_seen = ?
+                WHERE user_id = ?
+                """,
+                (reward, reward, now_iso, user_id),
+            )
+            u2 = conn.execute("SELECT credits FROM users WHERE user_id = ?", (user_id,)).fetchone()
+            return True, "ok", reward, int(u2["credits"]) if u2 else reward
+
+    async def get_monetization_stats(self) -> dict[str, Any]:
+        def _op() -> dict[str, Any]:
+            day_start = f"{self._today()}T00:00:00"
+            with self._connect() as conn:
+                stars_row = conn.execute(
+                    "SELECT COUNT(*), COALESCE(SUM(CAST(amount AS INTEGER)), 0) FROM payments WHERE provider = 'stars' AND status = 'paid'"
+                ).fetchone()
+                crypto_row = conn.execute(
+                    "SELECT COUNT(*), COALESCE(SUM(CAST(amount AS REAL)), 0.0) FROM payments WHERE provider = 'crypto_pay' AND status = 'paid'"
+                ).fetchone()
+                ad_total = conn.execute(
+                    "SELECT COUNT(*) FROM ad_sessions WHERE claimed = 1"
+                ).fetchone()[0]
+                ad_today = conn.execute(
+                    "SELECT COUNT(*) FROM ad_sessions WHERE claimed = 1 AND claimed_at >= ?",
+                    (day_start,),
+                ).fetchone()[0]
+                return {
+                    "stars_orders": int(stars_row[0] or 0),
+                    "stars_total": int(stars_row[1] or 0),
+                    "crypto_orders": int(crypto_row[0] or 0),
+                    "crypto_usd_total": float(crypto_row[1] or 0.0),
+                    "ad_rewards_total": int(ad_total),
+                    "ad_rewards_today": int(ad_today),
                 }
 
         return await asyncio.to_thread(_op)
@@ -1923,10 +2254,13 @@ async def send_downloaded_media(
 
 
 async def _get_bot_username(context: ContextTypes.DEFAULT_TYPE) -> str:
+    global BOT_USERNAME_CACHE
     username = context.bot.username
     if not username:
         me = await context.bot.get_me()
         username = me.username or ""
+    if username:
+        BOT_USERNAME_CACHE = username
     return username
 
 
@@ -2303,18 +2637,28 @@ def render_welcome_card_png(
 
 
 def _build_home_keyboard(is_admin: bool = False) -> InlineKeyboardMarkup:
-    """Drop2link Quick Actions inline keyboard matching the screenshot layout."""
+    """Drop2link Quick Actions inline keyboard matching the screenshot layout + monetization."""
+    ads_available = _is_miniapp_ad_active() or _is_shortener_active()
     rows: list[list[InlineKeyboardButton]] = [
         [InlineKeyboardButton("📥  Download Media  ›", callback_data="dash:download")],
         [
-            InlineKeyboardButton("👤 My Account", callback_data="dash:account"),
+            InlineKeyboardButton("💎 Buy Credits", callback_data="dash:store"),
             InlineKeyboardButton("🎁 Refer & Earn", callback_data="dash:referral"),
         ],
         [
+            InlineKeyboardButton("👤 My Account", callback_data="dash:account"),
             InlineKeyboardButton("🕘 Download History", callback_data="dash:history"),
-            InlineKeyboardButton("🎧 Help & Support", callback_data="dash:help"),
         ],
     ]
+    if ads_available:
+        rows.append(
+            [
+                InlineKeyboardButton("📺 Free Credits", callback_data="dash:earn"),
+                InlineKeyboardButton("🎧 Help & Support", callback_data="dash:help"),
+            ]
+        )
+    else:
+        rows.append([InlineKeyboardButton("🎧 Help & Support", callback_data="dash:help")])
     if is_admin:
         rows.append([InlineKeyboardButton("🛠 Admin Panel", callback_data="adm:menu")])
     return InlineKeyboardMarkup(rows)
@@ -2323,7 +2667,12 @@ def _build_home_keyboard(is_admin: bool = False) -> InlineKeyboardMarkup:
 def _build_dashboard_keyboard(ref_link: str, is_admin: bool = False) -> InlineKeyboardMarkup:
     from urllib.parse import quote
 
-    rows: list[list[InlineKeyboardButton]] = []
+    rows: list[list[InlineKeyboardButton]] = [
+        [
+            InlineKeyboardButton("💎 Buy Credits", callback_data="dash:store"),
+            InlineKeyboardButton("📺 Free Credits", callback_data="dash:earn"),
+        ]
+    ]
     if ref_link:
         share_text = quote(f"Download YouTube, Instagram, TeraBox & more fast with {BOT_BRAND_NAME}!")
         share_url = f"https://t.me/share/url?url={quote(ref_link, safe='')}&text={share_text}"
@@ -2546,31 +2895,35 @@ def _admin_menu_keyboard() -> InlineKeyboardMarkup:
         [
             [
                 InlineKeyboardButton("📊 Statistics", callback_data="adm:stats"),
+                InlineKeyboardButton("💰 Monetization", callback_data="adm:money"),
+            ],
+            [
                 InlineKeyboardButton("📢 Channel", callback_data="adm:channel"),
-            ],
-            [
                 InlineKeyboardButton("⚙️ Default Limit", callback_data="adm:limit"),
+            ],
+            [
                 InlineKeyboardButton("🎁 Ref Reward", callback_data="adm:reward"),
-            ],
-            [
                 InlineKeyboardButton("👥 Users List", callback_data="adm:users"),
-                InlineKeyboardButton("💳 Manage Credits", callback_data="adm:credits"),
             ],
             [
+                InlineKeyboardButton("💳 Manage Credits", callback_data="adm:credits"),
                 InlineKeyboardButton("🚫 Block / Unblock", callback_data="adm:block"),
-                InlineKeyboardButton("📣 Broadcast", callback_data="adm:broadcast"),
             ],
-            [InlineKeyboardButton("✖ Close", callback_data="adm:close")],
+            [
+                InlineKeyboardButton("📣 Broadcast", callback_data="adm:broadcast"),
+                InlineKeyboardButton("✖ Close", callback_data="adm:close"),
+            ],
         ]
     )
 
 
-def _admin_cancel_keyboard() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup([[InlineKeyboardButton("⬅ Back / Cancel", callback_data="adm:menu")]])
+def _admin_cancel_keyboard(back_cb: str = "adm:menu") -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([[InlineKeyboardButton("⬅ Back / Cancel", callback_data=back_cb)]])
 
 
 async def _render_admin_home() -> tuple[str, InlineKeyboardMarkup]:
     stats = await DB.get_admin_stats()
+    mstats = await DB.get_monetization_stats()
     settings = await DB.get_all_settings()
     channel_display = html.escape(settings["required_channel"] or "Not set (OFF)")
     channel_note = " <i>(Admins bypass)</i>" if settings["required_channel"] else ""
@@ -2578,7 +2931,8 @@ async def _render_admin_home() -> tuple[str, InlineKeyboardMarkup]:
         "🛠 <b>Admin Control Panel</b>\n\n"
         f"👥 Users: <b>{stats['total_users']}</b> (Active 7d: <b>{stats['active_users']}</b> • Blocked: <b>{stats['blocked_users']}</b>)\n"
         f"📥 Downloads: <b>{stats['total_downloads']}</b> (Today: <b>{stats['today_downloads']}</b>)\n"
-        f"🎁 Referrals: <b>{stats['total_referrals']}</b>\n\n"
+        f"🎁 Referrals: <b>{stats['total_referrals']}</b>\n"
+        f"💰 Revenue: <b>{mstats['stars_total']} ⭐</b> • <b>${mstats['crypto_usd_total']:.2f}</b> • <b>{mstats['ad_rewards_total']} ads</b>\n\n"
         f"📢 Required Channel: <code>{channel_display}</code>{channel_note}\n"
         f"⚙️ Default Limit: <b>{settings['default_download_limit']}</b> credits\n"
         f"💎 Referral Reward: <b>+{settings['referral_reward']}</b> credits"
@@ -2637,6 +2991,660 @@ async def _render_user_info(target_id: int) -> str:
         f"<code>/setcredits {row['user_id']} 10</code>\n"
         f"<code>/{'unblock' if row['is_blocked'] else 'block'} {row['user_id']}</code>"
     )
+
+
+# ---------------------------------------------------------------------------
+# Monetization Helpers — Stars, Crypto Pay, Rewarded Ads, Shortener & Sponsor
+# ---------------------------------------------------------------------------
+def _get_credit_packs(settings: dict[str, str]) -> list[dict[str, Any]]:
+    raw = settings.get("credit_packs", "")
+    if raw:
+        try:
+            data = json.loads(raw)
+            if isinstance(data, list) and data:
+                valid: list[dict[str, Any]] = []
+                for idx, item in enumerate(data):
+                    if not isinstance(item, dict):
+                        continue
+                    credits = int(item.get("credits", 0))
+                    stars = int(item.get("stars", 0))
+                    usd = float(item.get("usd", 0.0))
+                    if credits > 0 and (stars > 0 or usd > 0):
+                        valid.append(
+                            {
+                                "id": str(item.get("id") or f"pack_{credits}_{idx}"),
+                                "credits": credits,
+                                "stars": max(1, stars),
+                                "usd": max(0.01, round(usd, 2)),
+                                "label": str(item.get("label") or f"{credits} Credits")[:24],
+                            }
+                        )
+                if valid:
+                    return valid
+        except Exception:
+            pass
+    return list(DEFAULT_CREDIT_PACKS)
+
+
+def _find_pack(settings: dict[str, str], pack_id: str) -> Optional[dict[str, Any]]:
+    for p in _get_credit_packs(settings):
+        if p["id"] == pack_id:
+            return p
+    return None
+
+
+def _parse_credit_packs_text(raw: str) -> Optional[list[dict[str, Any]]]:
+    """Parse multiline 'credits:stars:usd:label' input."""
+    packs: list[dict[str, Any]] = []
+    for idx, line in enumerate(raw.splitlines()):
+        cleaned = line.strip()
+        if not cleaned:
+            continue
+        parts = [p.strip() for p in cleaned.split(":")]
+        if len(parts) < 3:
+            return None
+        try:
+            credits = int(parts[0])
+            stars = int(parts[1])
+            usd = float(parts[2])
+        except ValueError:
+            return None
+        if credits <= 0 or stars <= 0 or usd <= 0:
+            return None
+        label = parts[3][:24] if len(parts) >= 4 and parts[3] else f"{credits} Credits"
+        packs.append(
+            {
+                "id": f"pack_{credits}_{idx}",
+                "credits": credits,
+                "stars": stars,
+                "usd": round(usd, 2),
+                "label": label,
+            }
+        )
+    return packs if packs else None
+
+
+def _is_stars_active(settings: dict[str, str]) -> bool:
+    return settings.get("stars_enabled", "1") == "1"
+
+
+def _is_crypto_active(settings: dict[str, str]) -> bool:
+    return bool(CRYPTO_PAY_TOKEN) and settings.get("crypto_enabled", "1") == "1"
+
+
+def _is_miniapp_ad_active() -> bool:
+    return bool(PUBLIC_BASE_URL and (ADSGRAM_BLOCK_ID or MONETAG_ZONE_ID))
+
+
+def _is_shortener_active() -> bool:
+    return bool(PUBLIC_BASE_URL and SHORTENER_API_URL and SHORTENER_API_KEY)
+
+
+def _is_sponsor_active(settings: dict[str, str]) -> bool:
+    return settings.get("sponsor_enabled", "0") == "1" and bool(settings.get("sponsor_text", "").strip())
+
+
+def _safe_http_url(url: str) -> Optional[str]:
+    u = (url or "").strip()
+    if u.startswith("https://") or u.startswith("http://"):
+        return u
+    return None
+
+
+def _get_sponsor_snippet(settings: dict[str, str]) -> str:
+    if not _is_sponsor_active(settings):
+        return ""
+    body = html.escape(settings.get("sponsor_text", "").strip()[:280])
+    return f"\n\n📣 <i>Sponsored:</i> {body}"
+
+
+def _append_sponsor_button(
+    kb: InlineKeyboardMarkup, settings: dict[str, str]
+) -> InlineKeyboardMarkup:
+    if not _is_sponsor_active(settings):
+        return kb
+    label = settings.get("sponsor_btn_label", "").strip()
+    url = _safe_http_url(settings.get("sponsor_btn_url", ""))
+    if not label or not url:
+        return kb
+    rows = [list(row) for row in kb.inline_keyboard]
+    rows.append([InlineKeyboardButton(f"📣 {label[:40]}", url=url)])
+    return InlineKeyboardMarkup(rows)
+
+
+def _crypto_pay_api_base() -> str:
+    return (
+        "https://testnet-pay.crypt.bot/api/"
+        if CRYPTO_PAY_TESTNET
+        else "https://pay.crypt.bot/api/"
+    )
+
+
+def _crypto_pay_request_sync(method: str, payload: dict[str, Any]) -> dict[str, Any]:
+    url = _crypto_pay_api_base() + method
+    body = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=body,
+        headers={
+            "Content-Type": "application/json",
+            "Crypto-Pay-API-Token": CRYPTO_PAY_TOKEN,
+            "User-Agent": f"{BOT_BRAND_NAME}/1.0",
+        },
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+async def _create_crypto_invoice(
+    user_id: int, pack: dict[str, Any]
+) -> Optional[dict[str, Any]]:
+    if not CRYPTO_PAY_TOKEN:
+        return None
+    payload = {
+        "currency_type": "fiat",
+        "fiat": "USD",
+        "accepted_assets": CRYPTO_PAY_ASSETS,
+        "amount": f"{float(pack['usd']):.2f}",
+        "description": f"{BOT_BRAND_NAME}: {pack['credits']} download credits ({pack['label']})",
+        "payload": f"crypto:{pack['id']}:{user_id}",
+        "expires_in": 3600,
+    }
+    try:
+        res = await asyncio.to_thread(_crypto_pay_request_sync, "createInvoice", payload)
+        if res.get("ok") and isinstance(res.get("result"), dict):
+            return res["result"]
+        logger.warning("Crypto Pay createInvoice error: %s", res)
+    except Exception as exc:
+        logger.warning("Crypto Pay request failed: %s", exc)
+    return None
+
+
+async def _check_crypto_invoice_paid(invoice_id: str) -> Optional[str]:
+    """Return Crypto Pay invoice status ('paid', 'active', 'expired') or None on error."""
+    if not CRYPTO_PAY_TOKEN:
+        return None
+    try:
+        res = await asyncio.to_thread(
+            _crypto_pay_request_sync, "getInvoices", {"invoice_ids": str(invoice_id)}
+        )
+        if res.get("ok"):
+            items = (res.get("result") or {}).get("items") or []
+            if items and isinstance(items[0], dict):
+                return str(items[0].get("status") or "")
+    except Exception as exc:
+        logger.warning("Crypto Pay getInvoices failed: %s", exc)
+    return None
+
+
+def _shorten_url_sync(target_url: str) -> Optional[str]:
+    if not SHORTENER_API_URL or not SHORTENER_API_KEY:
+        return None
+    sep = "&" if "?" in SHORTENER_API_URL else "?"
+    api_url = (
+        f"{SHORTENER_API_URL}{sep}api={urllib.parse.quote(SHORTENER_API_KEY, safe='')}"
+        f"&url={urllib.parse.quote(target_url, safe='')}&format=json"
+    )
+    req = urllib.request.Request(api_url, headers={"User-Agent": f"{BOT_BRAND_NAME}/1.0"})
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        raw = resp.read().decode("utf-8", errors="replace").strip()
+    if raw.startswith("{"):
+        data = json.loads(raw)
+        for key in ("shortenedUrl", "short_url", "shortlink", "url", "link"):
+            val = str(data.get(key) or "").strip()
+            if val.startswith("https://") or val.startswith("http://"):
+                return val
+        return None
+    if raw.startswith("https://") or raw.startswith("http://"):
+        return raw.splitlines()[0].strip()
+    return None
+
+
+def verify_telegram_init_data(init_data: str, bot_token: str, max_age_seconds: int = 3600) -> Optional[int]:
+    """Verify Telegram WebApp initData HMAC-SHA256 signature and return verified user_id."""
+    if not init_data or not bot_token:
+        return None
+    try:
+        pairs = urllib.parse.parse_qsl(init_data, keep_blank_values=True)
+        data = dict(pairs)
+        recv_hash = data.pop("hash", "")
+        if not recv_hash:
+            return None
+        auth_date_str = data.get("auth_date", "")
+        if auth_date_str.isdigit():
+            if abs(int(time.time()) - int(auth_date_str)) > max_age_seconds:
+                return None
+        check_string = "\n".join(f"{k}={data[k]}" for k in sorted(data.keys()))
+        secret_key = hmac.new(b"WebAppData", bot_token.encode("utf-8"), hashlib.sha256).digest()
+        computed = hmac.new(secret_key, check_string.encode("utf-8"), hashlib.sha256).hexdigest()
+        if not hmac.compare_digest(computed, recv_hash):
+            return None
+        user_json = data.get("user", "")
+        if not user_json:
+            return None
+        user_obj = json.loads(user_json)
+        return int(user_obj["id"])
+    except Exception:
+        return None
+
+
+def _notify_user_credits_sync(user_id: int, text: str) -> None:
+    """Best-effort Telegram sendMessage from background HTTP threads."""
+    if not BOT_TOKEN or not user_id:
+        return
+    try:
+        url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
+        payload = json.dumps(
+            {"chat_id": int(user_id), "text": text, "parse_mode": "HTML"}
+        ).encode("utf-8")
+        req = urllib.request.Request(
+            url, data=payload, headers={"Content-Type": "application/json"}, method="POST"
+        )
+        urllib.request.urlopen(req, timeout=10).read()
+    except Exception:
+        pass
+
+
+def _build_ad_webapp_html(token: str, reward_credits: int) -> str:
+    safe_brand = html.escape(BOT_BRAND_NAME)
+    safe_token_js = json.dumps(token)
+    safe_adsgram_id_js = json.dumps(ADSGRAM_BLOCK_ID)
+    safe_monetag_id_js = json.dumps(MONETAG_ZONE_ID)
+    adsgram_script = '<script src="https://sad.adsgram.ai/js/sad.min.js"></script>' if ADSGRAM_BLOCK_ID else ""
+    monetag_script = (
+        f'<script src="//libtl.com/sdk.js" data-zone="{html.escape(MONETAG_ZONE_ID)}" data-sdk="show_{html.escape(MONETAG_ZONE_ID)}"></script>'
+        if (not ADSGRAM_BLOCK_ID and MONETAG_ZONE_ID)
+        else ""
+    )
+    return f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no" />
+<title>{safe_brand} — Earn Free Credits</title>
+<script src="https://telegram.org/js/telegram-web-app.js"></script>
+{adsgram_script}
+{monetag_script}
+<style>
+  body {{
+    margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    background: linear-gradient(155deg, #0f172a 0%, #1e1b4b 60%, #312e81 100%);
+    color: #f8fafc; min-height: 100vh; display: flex; align-items: center; justify-content: center;
+    padding: 20px; box-sizing: border-box;
+  }}
+  .card {{
+    width: 100%; max-width: 380px; background: rgba(255,255,255,0.08);
+    border: 1px solid rgba(255,255,255,0.16); border-radius: 24px;
+    padding: 28px 22px; text-align: center; backdrop-filter: blur(12px);
+    box-shadow: 0 20px 50px rgba(0,0,0,0.4);
+  }}
+  .badge {{
+    display: inline-block; padding: 6px 14px; border-radius: 999px;
+    background: rgba(34,197,94,0.18); color: #86efac; font-weight: 600; font-size: 13px;
+    margin-bottom: 14px;
+  }}
+  h1 {{ font-size: 24px; margin: 4px 0 8px; }}
+  p {{ color: #cbd5e1; font-size: 15px; line-height: 1.45; margin: 0 0 22px; }}
+  button {{
+    width: 100%; border: 0; border-radius: 14px; padding: 15px 18px;
+    font-size: 16px; font-weight: 700; color: #fff; cursor: pointer;
+    background: linear-gradient(90deg, #2563eb, #7c3aed);
+    box-shadow: 0 8px 24px rgba(124,58,237,0.35);
+  }}
+  button:disabled {{ opacity: 0.6; cursor: not-allowed; }}
+  .status {{ margin-top: 16px; font-size: 14px; color: #e2e8f0; min-height: 20px; }}
+</style>
+</head>
+<body>
+  <div class="card">
+    <div class="badge">+{int(reward_credits)} Free Credit(s)</div>
+    <h1>{safe_brand}</h1>
+    <p>Watch a short sponsor ad to unlock <b>+{int(reward_credits)} download credit(s)</b> instantly.</p>
+    <button id="watchBtn" onclick="startAd()">Watch Ad &amp; Claim</button>
+    <div class="status" id="status">Ready when you are.</div>
+  </div>
+<script>
+  const tg = window.Telegram && window.Telegram.WebApp;
+  if (tg) {{ tg.ready(); tg.expand(); }}
+  const SESSION_TOKEN = {safe_token_js};
+  const ADSGRAM_ID = {safe_adsgram_id_js};
+  const MONETAG_ID = {safe_monetag_id_js};
+  const btn = document.getElementById("watchBtn");
+  const statusEl = document.getElementById("status");
+
+  async function claimReward() {{
+    statusEl.textContent = "Verifying reward...";
+    const initData = tg ? (tg.initData || "") : "";
+    const resp = await fetch("/ad/complete", {{
+      method: "POST",
+      headers: {{"Content-Type": "application/json"}},
+      body: JSON.stringify({{ token: SESSION_TOKEN, initData }})
+    }});
+    const data = await resp.json();
+    if (data.ok) {{
+      statusEl.textContent = "✅ +" + data.reward + " credit(s) added! Balance: " + data.credits;
+      btn.textContent = "Claimed!";
+      setTimeout(() => {{ if (tg) tg.close(); }}, 1500);
+    }} else {{
+      statusEl.textContent = "⚠️ Could not claim: " + (data.error || "try again");
+      btn.disabled = false;
+    }}
+  }}
+
+  async function startAd() {{
+    btn.disabled = true;
+    statusEl.textContent = "Loading ad...";
+    try {{
+      if (ADSGRAM_ID && window.Adsgram) {{
+        const ctrl = window.Adsgram.init({{ blockId: ADSGRAM_ID }});
+        await ctrl.show();
+        await claimReward();
+      }} else if (MONETAG_ID && typeof window["show_" + MONETAG_ID] === "function") {{
+        await window["show_" + MONETAG_ID]();
+        await claimReward();
+      }} else {{
+        statusEl.textContent = "Ad SDK not ready yet. Please retry in a moment.";
+        btn.disabled = false;
+      }}
+    }} catch (err) {{
+      statusEl.textContent = "Ad closed before completion. Try again to earn credits.";
+      btn.disabled = false;
+    }}
+  }}
+</script>
+</body>
+</html>"""
+
+
+def _build_claim_page_html(ok: bool, title: str, message: str, bot_username: str = "") -> str:
+    safe_brand = html.escape(BOT_BRAND_NAME)
+    accent = "#22c55e" if ok else "#f59e0b"
+    back_btn = (
+        f'<a class="btn" href="https://t.me/{html.escape(bot_username)}">Return to {safe_brand}</a>'
+        if bot_username
+        else ""
+    )
+    return f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>{safe_brand} — {html.escape(title)}</title>
+<style>
+  body {{
+    margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    background: linear-gradient(155deg, #0f172a 0%, #1e1b4b 60%, #312e81 100%);
+    color: #f8fafc; min-height: 100vh; display: flex; align-items: center; justify-content: center; padding: 20px;
+  }}
+  .card {{
+    width: 100%; max-width: 380px; background: rgba(255,255,255,0.08);
+    border: 1px solid rgba(255,255,255,0.16); border-radius: 24px;
+    padding: 28px 22px; text-align: center;
+  }}
+  h1 {{ color: {accent}; margin: 0 0 10px; font-size: 24px; }}
+  p {{ color: #e2e8f0; line-height: 1.5; margin: 0 0 22px; }}
+  .btn {{
+    display: inline-block; padding: 13px 22px; border-radius: 14px; text-decoration: none;
+    color: #fff; font-weight: 700; background: linear-gradient(90deg, #2563eb, #7c3aed);
+  }}
+</style>
+</head>
+<body>
+  <div class="card">
+    <h1>{html.escape(title)}</h1>
+    <p>{html.escape(message)}</p>
+    {back_btn}
+  </div>
+</body>
+</html>"""
+
+
+async def _render_store_view(
+    context: ContextTypes.DEFAULT_TYPE, user_id: int
+) -> tuple[str, InlineKeyboardMarkup]:
+    settings = await DB.get_all_settings()
+    packs = _get_credit_packs(settings)
+    credits = await DB.get_credits(user_id)
+    stars_on = _is_stars_active(settings)
+    crypto_on = _is_crypto_active(settings)
+    bal_label = "Unlimited (Admin)" if user_id in ADMIN_IDS else f"<b>{credits}</b>"
+
+    lines = [
+        f"💎 <b>Buy Download Credits — {html.escape(BOT_BRAND_NAME)}</b>\n",
+        f"Current balance: {bal_label} credit(s)\n",
+    ]
+    rows: list[list[InlineKeyboardButton]] = []
+
+    if stars_on:
+        lines.append("⭐ <b>Pay with Telegram Stars</b> (instant):")
+        for p in packs:
+            lines.append(f"  • <b>{p['credits']} credits</b> ({html.escape(p['label'])}) — <b>{p['stars']} ⭐</b>")
+            rows.append(
+                [InlineKeyboardButton(f"⭐ {p['credits']} Credits — {p['stars']} Stars", callback_data=f"buy:stars:{p['id']}")]
+            )
+        lines.append("")
+
+    if crypto_on:
+        lines.append(f"₿ <b>Pay with Crypto</b> ({html.escape(CRYPTO_PAY_ASSETS)} via CryptoBot):")
+        for p in packs:
+            rows.append(
+                [InlineKeyboardButton(f"₿ {p['credits']} Credits — ${p['usd']:.2f}", callback_data=f"buy:crypto:{p['id']}")]
+            )
+        lines.append("")
+
+    if not stars_on and not crypto_on:
+        lines.append("<i>Paid credit packs are currently paused. Check Free Credits or Refer & Earn below!</i>")
+
+    rows.append(
+        [
+            InlineKeyboardButton("📺 Free Credits", callback_data="dash:earn"),
+            InlineKeyboardButton("🎁 Refer & Earn", callback_data="dash:referral"),
+        ]
+    )
+    rows.append([InlineKeyboardButton("🏠 Home Menu", callback_data="dash:home")])
+    return "\n".join(lines).strip(), InlineKeyboardMarkup(rows)
+
+
+async def _render_earn_view(
+    context: ContextTypes.DEFAULT_TYPE, user_id: int
+) -> tuple[str, InlineKeyboardMarkup]:
+    settings = await DB.get_all_settings()
+    reward = max(1, int(settings.get("ad_reward_credits", "1") or "1"))
+    daily_limit = max(0, int(settings.get("ad_daily_limit", "5") or "5"))
+    used_today = await DB.get_user_ad_rewards_today(user_id)
+    ref_reward = settings.get("referral_reward", str(DEFAULT_REFERRAL_REWARD))
+
+    miniapp_on = _is_miniapp_ad_active()
+    shortener_on = _is_shortener_active()
+    rows: list[list[InlineKeyboardButton]] = []
+    lines = [
+        f"📺 <b>Earn Free Credits — {html.escape(BOT_BRAND_NAME)}</b>\n",
+        f"Ad rewards today: <b>{used_today}/{daily_limit}</b>",
+        f"Reward per ad/unlock: <b>+{reward} credit(s)</b>\n",
+    ]
+
+    if miniapp_on or shortener_on:
+        if used_today >= daily_limit:
+            lines.append("⏳ You reached today's ad reward limit. Invite friends or buy credits for instant access!")
+        else:
+            if miniapp_on:
+                token = await DB.create_ad_session(user_id, "miniapp", reward)
+                if token:
+                    ad_url = f"{PUBLIC_BASE_URL}/ad?t={urllib.parse.quote(token, safe='')}"
+                    rows.append(
+                        [InlineKeyboardButton(f"🎬 Watch Video Ad (+{reward})", web_app=WebAppInfo(url=ad_url))]
+                    )
+                    lines.append("• Tap <b>Watch Video Ad</b> for instant credits inside Telegram.")
+            if shortener_on:
+                rows.append(
+                    [InlineKeyboardButton(f"🔗 Unlock Ad Link (+{reward})", callback_data="earn:short")]
+                )
+                lines.append("• Tap <b>Unlock Ad Link</b> to complete a quick sponsor page.")
+    else:
+        lines.append("<i>Ad rewards are not enabled right now. Earn free credits by inviting friends below!</i>")
+
+    lines.append(f"\n🎁 <b>Refer & Earn:</b> Get <b>+{ref_reward} credit(s)</b> for every friend who joins!")
+    rows.append(
+        [
+            InlineKeyboardButton("🎁 Refer & Earn", callback_data="dash:referral"),
+            InlineKeyboardButton("💎 Buy Credits", callback_data="dash:store"),
+        ]
+    )
+    rows.append([InlineKeyboardButton("🏠 Home Menu", callback_data="dash:home")])
+    return "\n".join(lines), InlineKeyboardMarkup(rows)
+
+
+async def _send_stars_invoice(
+    chat_id: int, context: ContextTypes.DEFAULT_TYPE, user_id: int, pack: dict[str, Any]
+) -> None:
+    await context.bot.send_invoice(
+        chat_id=chat_id,
+        title=f"{pack['credits']} Download Credits",
+        description=f"{BOT_BRAND_NAME} — {pack['label']} pack ({pack['credits']} credits, never expire).",
+        payload=f"stars:{pack['id']}:{user_id}",
+        currency="XTR",
+        prices=[LabeledPrice(label=f"{pack['credits']} Credits", amount=int(pack["stars"]))],
+        provider_token="",
+    )
+
+
+async def handle_buy_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    user = update.effective_user
+    if not user or not update.message:
+        return
+    await DB.register_user(user.id, user.username, user.first_name)
+    if not await _ensure_user_allowed(update, context):
+        return
+    text, kb = await _render_store_view(context, user.id)
+    await update.message.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=kb)
+
+
+async def handle_earn_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    user = update.effective_user
+    if not user or not update.message:
+        return
+    await DB.register_user(user.id, user.username, user.first_name)
+    if not await _ensure_user_allowed(update, context):
+        return
+    text, kb = await _render_earn_view(context, user.id)
+    await update.message.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=kb)
+
+
+async def handle_precheckout(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    query = update.pre_checkout_query
+    if not query:
+        return
+    payload = query.invoice_payload or ""
+    parts = payload.split(":")
+    if len(parts) != 3 or parts[0] != "stars":
+        await query.answer(ok=False, error_message="Invalid invoice payload.")
+        return
+    settings = await DB.get_all_settings()
+    if not _is_stars_active(settings):
+        await query.answer(ok=False, error_message="Stars payments are currently disabled.")
+        return
+    pack = _find_pack(settings, parts[1])
+    if not pack or int(query.total_amount) != int(pack["stars"]):
+        await query.answer(ok=False, error_message="Credit pack changed. Please reopen /buy.")
+        return
+    await query.answer(ok=True)
+
+
+async def handle_successful_payment(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    message = update.message
+    user = update.effective_user
+    if not message or not user or not message.successful_payment:
+        return
+    sp = message.successful_payment
+    if sp.currency != "XTR":
+        return
+    parts = (sp.invoice_payload or "").split(":")
+    if len(parts) != 3 or parts[0] != "stars":
+        return
+    pack_id = parts[1]
+    settings = await DB.get_all_settings()
+    pack = _find_pack(settings, pack_id)
+    credits = int(pack["credits"]) if pack else 0
+    if credits <= 0:
+        logger.error("Unknown Stars pack_id=%s charge=%s", pack_id, sp.telegram_payment_charge_id)
+        return
+    await DB.register_user(user.id, user.username, user.first_name)
+    new_bal = await DB.record_stars_payment(
+        user_id=user.id,
+        charge_id=sp.telegram_payment_charge_id,
+        pack_id=pack_id,
+        credits=credits,
+        stars_amount=int(sp.total_amount),
+    )
+    if new_bal is None:
+        return  # already processed
+    await message.reply_text(
+        f"🎉 <b>Payment Successful!</b>\n\n"
+        f"Added: <b>+{credits} download credits</b>\n"
+        f"Paid: <b>{sp.total_amount} ⭐</b>\n"
+        f"New balance: <b>{new_bal} credits</b>\n\n"
+        "Send any link anytime to start downloading!",
+        parse_mode=ParseMode.HTML,
+        reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🏠 Home Menu", callback_data="dash:home")]]),
+    )
+
+
+async def _render_admin_monetization() -> tuple[str, InlineKeyboardMarkup]:
+    settings = await DB.get_all_settings()
+    mstats = await DB.get_monetization_stats()
+    stars_on = _is_stars_active(settings)
+    crypto_toggle = settings.get("crypto_enabled", "1") == "1"
+    crypto_ready = bool(CRYPTO_PAY_TOKEN)
+    sponsor_on = _is_sponsor_active(settings)
+    miniapp_ready = _is_miniapp_ad_active()
+    shortener_ready = _is_shortener_active()
+
+    crypto_status = (
+        ("🟢 ON" if crypto_toggle else "🔴 OFF")
+        if crypto_ready
+        else "⚪ Needs CRYPTO_PAY_TOKEN"
+    )
+    miniapp_status = (
+        f"🟢 Ready ({'AdsGram' if ADSGRAM_BLOCK_ID else 'Monetag'})"
+        if miniapp_ready
+        else "⚪ Needs ADSGRAM_BLOCK_ID or MONETAG_ZONE_ID"
+    )
+    shortener_status = (
+        "🟢 Ready"
+        if shortener_ready
+        else "⚪ Needs SHORTENER_API_URL + KEY"
+    )
+    text = (
+        "💰 <b>Monetization Control Center</b>\n\n"
+        f"⭐ <b>Telegram Stars:</b> {'🟢 ON' if stars_on else '🔴 OFF'}\n"
+        f"   Orders: <b>{mstats['stars_orders']}</b> • Total: <b>{mstats['stars_total']} ⭐</b>\n\n"
+        f"₿ <b>Crypto Pay (@CryptoBot):</b> {crypto_status}\n"
+        f"   Orders: <b>{mstats['crypto_orders']}</b> • Total: <b>${mstats['crypto_usd_total']:.2f}</b>\n\n"
+        f"📺 <b>Mini App Ads:</b> {miniapp_status}\n"
+        f"🔗 <b>Shortener Ads:</b> {shortener_status}\n"
+        f"   Rewards: <b>{mstats['ad_rewards_today']}</b> today • <b>{mstats['ad_rewards_total']}</b> total\n\n"
+        f"📣 <b>Sponsor Footer Ad:</b> {'🟢 ON' if sponsor_on else '🔴 OFF'}\n"
+        f"🌐 Base URL: <code>{html.escape(PUBLIC_BASE_URL or 'Not set')}</code>"
+    )
+    kb = InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton(f"⭐ Stars: {'ON' if stars_on else 'OFF'}", callback_data="adm:toggle_stars"),
+                InlineKeyboardButton(f"₿ Crypto: {'ON' if crypto_toggle else 'OFF'}", callback_data="adm:toggle_crypto"),
+            ],
+            [
+                InlineKeyboardButton("📦 Credit Packs", callback_data="adm:packs"),
+                InlineKeyboardButton("📣 Sponsor Ad", callback_data="adm:sponsor"),
+            ],
+            [
+                InlineKeyboardButton("📺 Ad Rewards", callback_data="adm:ads"),
+                InlineKeyboardButton("🧾 Payments", callback_data="adm:payments"),
+            ],
+            [InlineKeyboardButton("⬅ Back to Admin", callback_data="adm:menu")],
+        ]
+    )
+    return text, kb
 
 
 async def handle_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -3130,6 +4138,78 @@ async def _handle_admin_text_input(update: Update, context: ContextTypes.DEFAULT
             parse_mode=ParseMode.HTML,
             reply_markup=_admin_menu_keyboard(),
         )
+    elif state == "edit_packs":
+        packs = _parse_credit_packs_text(raw)
+        if not packs:
+            await update.message.reply_text(
+                "⚠️ Invalid format. Send one pack per line:\n"
+                "<code>10:15:0.50:Starter</code>\n"
+                "<code>30:35:1.20:Popular</code>\n"
+                "<i>(format: credits:stars:usd:label)</i>",
+                parse_mode=ParseMode.HTML,
+                reply_markup=_admin_cancel_keyboard("adm:packs"),
+            )
+            return
+        await DB.set_setting("credit_packs", json.dumps(packs))
+        text, kb = await _render_admin_monetization()
+        await update.message.reply_text(
+            f"✅ Saved <b>{len(packs)}</b> credit pack(s)!\n\n" + text,
+            parse_mode=ParseMode.HTML,
+            reply_markup=kb,
+        )
+    elif state == "sponsor_text":
+        await DB.set_setting("sponsor_text", raw[:280])
+        await DB.set_setting("sponsor_enabled", "1")
+        await update.message.reply_text(
+            "✅ Sponsor ad text saved and turned <b>ON</b>!\n"
+            f"Preview: <i>{html.escape(raw[:280])}</i>",
+            parse_mode=ParseMode.HTML,
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("📣 Sponsor Settings", callback_data="adm:sponsor")]]),
+        )
+    elif state == "sponsor_btn":
+        if "|" not in raw:
+            await update.message.reply_text(
+                "⚠️ Use format: <code>Join Partner | https://t.me/yourpartner</code>",
+                parse_mode=ParseMode.HTML,
+                reply_markup=_admin_cancel_keyboard("adm:sponsor"),
+            )
+            return
+        lbl, url = [p.strip() for p in raw.split("|", 1)]
+        safe_url = _safe_http_url(url)
+        if not lbl or not safe_url:
+            await update.message.reply_text(
+                "⚠️ Provide a non-empty button label and a valid <code>https://</code> URL.",
+                parse_mode=ParseMode.HTML,
+                reply_markup=_admin_cancel_keyboard("adm:sponsor"),
+            )
+            return
+        await DB.set_setting("sponsor_btn_label", lbl[:40])
+        await DB.set_setting("sponsor_btn_url", safe_url)
+        await update.message.reply_text(
+            f"✅ Sponsor button saved: <b>{html.escape(lbl[:40])}</b> → <code>{html.escape(safe_url)}</code>",
+            parse_mode=ParseMode.HTML,
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("📣 Sponsor Settings", callback_data="adm:sponsor")]]),
+        )
+    elif state == "ad_reward":
+        if not raw.isdigit() or int(raw) < 1:
+            await update.message.reply_text("⚠️ Send a positive integer (e.g. <code>1</code> or <code>2</code>).", parse_mode=ParseMode.HTML, reply_markup=_admin_cancel_keyboard("adm:ads"))
+            return
+        await DB.set_setting("ad_reward_credits", str(int(raw)))
+        await update.message.reply_text(
+            f"✅ Ad reward updated to <b>+{int(raw)} credit(s)</b> per ad/unlock.",
+            parse_mode=ParseMode.HTML,
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("📺 Ad Settings", callback_data="adm:ads")]]),
+        )
+    elif state == "ad_limit":
+        if not raw.isdigit():
+            await update.message.reply_text("⚠️ Send a non-negative integer (e.g. <code>5</code>).", parse_mode=ParseMode.HTML, reply_markup=_admin_cancel_keyboard("adm:ads"))
+            return
+        await DB.set_setting("ad_daily_limit", str(int(raw)))
+        await update.message.reply_text(
+            f"✅ Daily ad reward limit updated to <b>{int(raw)}</b> per user.",
+            parse_mode=ParseMode.HTML,
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("📺 Ad Settings", callback_data="adm:ads")]]),
+        )
 
 
 async def _handle_admin_callback(update: Update, context: ContextTypes.DEFAULT_TYPE, action: str) -> None:
@@ -3362,6 +4442,198 @@ async def _handle_admin_callback(update: Update, context: ContextTypes.DEFAULT_T
             parse_mode=ParseMode.HTML,
             reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("⬅ Back to Admin", callback_data="adm:menu")]]),
         )
+        return
+
+    if action == "adm:money":
+        ADMIN_INPUT_STATE.pop(user.id, None)
+        text, kb = await _render_admin_monetization()
+        await query.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=kb)
+        return
+
+    if action == "adm:toggle_stars":
+        cur = await DB.get_setting("stars_enabled", "1")
+        await DB.set_setting("stars_enabled", "0" if cur == "1" else "1")
+        text, kb = await _render_admin_monetization()
+        await query.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=kb)
+        return
+
+    if action == "adm:toggle_crypto":
+        cur = await DB.get_setting("crypto_enabled", "1")
+        await DB.set_setting("crypto_enabled", "0" if cur == "1" else "1")
+        text, kb = await _render_admin_monetization()
+        await query.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=kb)
+        return
+
+    if action == "adm:packs":
+        settings = await DB.get_all_settings()
+        packs = _get_credit_packs(settings)
+        lines = [
+            f"  • <b>{p['credits']} credits</b> ({html.escape(p['label'])}) — <b>{p['stars']} ⭐</b> | <b>${p['usd']:.2f}</b>"
+            for p in packs
+        ]
+        await query.edit_message_text(
+            "📦 <b>Credit Packs</b>\n\n" + "\n".join(lines),
+            parse_mode=ParseMode.HTML,
+            reply_markup=InlineKeyboardMarkup(
+                [
+                    [InlineKeyboardButton("✏️ Edit Packs", callback_data="adm:edit_packs")],
+                    [InlineKeyboardButton("🔄 Reset Defaults", callback_data="adm:reset_packs")],
+                    [InlineKeyboardButton("⬅ Back", callback_data="adm:money")],
+                ]
+            ),
+        )
+        return
+
+    if action == "adm:edit_packs":
+        ADMIN_INPUT_STATE[user.id] = "edit_packs"
+        await query.edit_message_text(
+            "✏️ <b>Edit Credit Packs</b>\n\n"
+            "Send one pack per line in format:\n"
+            "<code>credits:stars:usd:label</code>\n\n"
+            "Example:\n"
+            "<code>10:15:0.50:Starter\n30:35:1.20:Popular\n100:99:3.00:Pro</code>",
+            parse_mode=ParseMode.HTML,
+            reply_markup=_admin_cancel_keyboard("adm:packs"),
+        )
+        return
+
+    if action == "adm:reset_packs":
+        await DB.set_setting("credit_packs", json.dumps(DEFAULT_CREDIT_PACKS))
+        text, kb = await _render_admin_monetization()
+        await query.edit_message_text(
+            "✅ Credit packs reset to defaults.\n\n" + text,
+            parse_mode=ParseMode.HTML,
+            reply_markup=kb,
+        )
+        return
+
+    if action == "adm:sponsor":
+        settings = await DB.get_all_settings()
+        on = settings.get("sponsor_enabled", "0") == "1"
+        s_txt = html.escape(settings.get("sponsor_text", "").strip() or "Not set")
+        b_lbl = html.escape(settings.get("sponsor_btn_label", "").strip() or "None")
+        b_url = html.escape(settings.get("sponsor_btn_url", "").strip() or "None")
+        await query.edit_message_text(
+            "📣 <b>Sponsor Footer Ad Settings</b>\n\n"
+            f"Status: <b>{'🟢 ON' if on else '🔴 OFF'}</b>\n"
+            f"Text: <i>{s_txt}</i>\n"
+            f"Button: <b>{b_lbl}</b>\n"
+            f"URL: <code>{b_url}</code>\n\n"
+            "<i>Shown automatically when users send a link and after downloads finish.</i>",
+            parse_mode=ParseMode.HTML,
+            reply_markup=InlineKeyboardMarkup(
+                [
+                    [InlineKeyboardButton(f"Toggle: {'Turn OFF' if on else 'Turn ON'}", callback_data="adm:toggle_sponsor")],
+                    [
+                        InlineKeyboardButton("✏️ Set Ad Text", callback_data="adm:sponsor_text"),
+                        InlineKeyboardButton("🔗 Set Ad Button", callback_data="adm:sponsor_btn"),
+                    ],
+                    [InlineKeyboardButton("🗑 Clear Sponsor Ad", callback_data="adm:sponsor_clear")],
+                    [InlineKeyboardButton("⬅ Back", callback_data="adm:money")],
+                ]
+            ),
+        )
+        return
+
+    if action == "adm:toggle_sponsor":
+        cur = await DB.get_setting("sponsor_enabled", "0")
+        await DB.set_setting("sponsor_enabled", "0" if cur == "1" else "1")
+        await _handle_admin_callback(update, context, "adm:sponsor")
+        return
+
+    if action == "adm:sponsor_text":
+        ADMIN_INPUT_STATE[user.id] = "sponsor_text"
+        await query.edit_message_text(
+            "✏️ <b>Set Sponsor Ad Text</b>\n\n"
+            "Send a short message (up to 280 chars) to display below link prompts & completed downloads.",
+            parse_mode=ParseMode.HTML,
+            reply_markup=_admin_cancel_keyboard("adm:sponsor"),
+        )
+        return
+
+    if action == "adm:sponsor_btn":
+        ADMIN_INPUT_STATE[user.id] = "sponsor_btn"
+        await query.edit_message_text(
+            "🔗 <b>Set Sponsor Button</b>\n\n"
+            "Send: <code>Button Label | https://t.me/channel_or_site</code>",
+            parse_mode=ParseMode.HTML,
+            reply_markup=_admin_cancel_keyboard("adm:sponsor"),
+        )
+        return
+
+    if action == "adm:sponsor_clear":
+        await DB.set_setting("sponsor_enabled", "0")
+        await DB.set_setting("sponsor_text", "")
+        await DB.set_setting("sponsor_btn_label", "")
+        await DB.set_setting("sponsor_btn_url", "")
+        await _handle_admin_callback(update, context, "adm:sponsor")
+        return
+
+    if action == "adm:ads":
+        settings = await DB.get_all_settings()
+        reward = settings.get("ad_reward_credits", "1")
+        dlimit = settings.get("ad_daily_limit", "5")
+        base = PUBLIC_BASE_URL or "https://YOUR-RENDER-URL.onrender.com"
+        await query.edit_message_text(
+            "📺 <b>Rewarded Ads &amp; Shortener Setup</b>\n\n"
+            f"Reward per completion: <b>+{html.escape(reward)} credit(s)</b>\n"
+            f"Daily cap per user: <b>{html.escape(dlimit)}</b>\n\n"
+            f"<b>AdsGram:</b> {'🟢 Set' if ADSGRAM_BLOCK_ID else '⚪ Unset'} (<code>ADSGRAM_BLOCK_ID</code>)\n"
+            f"<b>Monetag:</b> {'🟢 Set' if MONETAG_ZONE_ID else '⚪ Unset'} (<code>MONETAG_ZONE_ID</code>)\n"
+            f"<b>Shortener:</b> {'🟢 Set' if _is_shortener_active() else '⚪ Unset'} (<code>SHORTENER_API_URL</code> + <code>SHORTENER_API_KEY</code>)\n\n"
+            f"<b>Mini App URL:</b> <code>{html.escape(base)}/ad</code>\n"
+            f"<b>AdsGram S2S URL:</b>\n<code>{html.escape(base)}/ad/s2s?userid=[userId]&amp;secret=YOUR_ADSGRAM_SECRET</code>",
+            parse_mode=ParseMode.HTML,
+            reply_markup=InlineKeyboardMarkup(
+                [
+                    [
+                        InlineKeyboardButton("✏️ Reward Amount", callback_data="adm:ad_reward"),
+                        InlineKeyboardButton("✏️ Daily Limit", callback_data="adm:ad_limit"),
+                    ],
+                    [InlineKeyboardButton("⬅ Back", callback_data="adm:money")],
+                ]
+            ),
+        )
+        return
+
+    if action == "adm:ad_reward":
+        ADMIN_INPUT_STATE[user.id] = "ad_reward"
+        await query.edit_message_text(
+            "✏️ Send how many credits to award per completed ad/link (e.g. <code>1</code> or <code>2</code>):",
+            parse_mode=ParseMode.HTML,
+            reply_markup=_admin_cancel_keyboard("adm:ads"),
+        )
+        return
+
+    if action == "adm:ad_limit":
+        ADMIN_INPUT_STATE[user.id] = "ad_limit"
+        await query.edit_message_text(
+            "✏️ Send max ad rewards allowed per user per day (e.g. <code>5</code>):",
+            parse_mode=ParseMode.HTML,
+            reply_markup=_admin_cancel_keyboard("adm:ads"),
+        )
+        return
+
+    if action == "adm:payments":
+        rows = await DB.get_recent_payments(12)
+        if not rows:
+            body = "<i>No payment records yet.</i>"
+        else:
+            lines = []
+            for r in rows:
+                icon = "⭐" if r["provider"] == "stars" else "₿"
+                st = "✅" if r["status"] == "paid" else "⏳"
+                lines.append(
+                    f"{st} {icon} <code>{r['user_id']}</code> • <b>+{r['credits']} cr</b> • "
+                    f"{html.escape(str(r['amount']))} {html.escape(str(r['currency']))}"
+                )
+            body = "\n".join(lines)
+        await query.edit_message_text(
+            f"🧾 <b>Recent Payments</b>\n\n{body}",
+            parse_mode=ParseMode.HTML,
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("⬅ Back", callback_data="adm:money")]]),
+        )
+        return
 
 
 async def handle_link(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -3398,7 +4670,8 @@ async def handle_link(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         ref_link = await _build_referral_link(context, user.id)
         text, kb = (
             "🎟 <b>No Download Credits Left</b>\n\n"
-            "Invite friends with your referral link to earn free download credits!",
+            "Get more credits right away using <b>Telegram Stars</b>, <b>Crypto</b>, "
+            "<b>Free Ads</b>, or by inviting friends!",
             _build_dashboard_keyboard(ref_link, is_admin=False),
         )
         await message.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=kb)
@@ -3431,6 +4704,7 @@ async def handle_link(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     )
     PENDING_REQUESTS[token] = req
 
+    settings = await DB.get_all_settings()
     meta_line = (
         f"Items: <b>{req.item_count}</b>"
         if req.is_carousel
@@ -3440,11 +4714,13 @@ async def handle_link(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         f"🎬 <b>{html.escape(req.title[:160])}</b>\n"
         f"Platform: <b>{html.escape(platform)}</b> • {meta_line}\n\n"
         f"Choose download quality:"
+        + _get_sponsor_snippet(settings)
     )
     await status.edit_text(
         prompt,
         parse_mode=ParseMode.HTML,
-        reply_markup=build_quality_keyboard(req),
+        reply_markup=_append_sponsor_button(build_quality_keyboard(req), settings),
+        disable_web_page_preview=True,
     )
 
 
@@ -3489,9 +4765,157 @@ async def handle_quality_callback(update: Update, context: ContextTypes.DEFAULT_
             text, kb = await _render_help_view(is_admin=user.id in ADMIN_IDS)
         elif data == "dash:referral":
             text, kb = await _render_referral_view(context, user.id)
+        elif data == "dash:store":
+            text, kb = await _render_store_view(context, user.id)
+        elif data == "dash:earn":
+            text, kb = await _render_earn_view(context, user.id)
         else:
             text, kb = await _render_dashboard(context, user.id)
         await _respond_callback(query, text, kb)
+        return
+
+    if data.startswith("buy:"):
+        await query.answer()
+        await DB.register_user(user.id, user.username, user.first_name)
+        if not await _ensure_user_allowed(update, context, edit_target=query):
+            return
+        parts_b = data.split(":")
+        if len(parts_b) != 3:
+            return
+        method, pack_id = parts_b[1], parts_b[2]
+        settings = await DB.get_all_settings()
+        pack = _find_pack(settings, pack_id)
+        if not pack:
+            await _respond_callback(query, "⚠️ This credit pack is no longer available.", InlineKeyboardMarkup([[InlineKeyboardButton("💎 Back to Store", callback_data="dash:store")]]))
+            return
+        if method == "stars":
+            if not _is_stars_active(settings):
+                await _respond_callback(query, "⚠️ Telegram Stars payments are currently disabled.", InlineKeyboardMarkup([[InlineKeyboardButton("⬅ Back", callback_data="dash:store")]]))
+                return
+            if query.message:
+                await _send_stars_invoice(query.message.chat_id, context, user.id, pack)
+            return
+        if method == "crypto":
+            if not _is_crypto_active(settings):
+                await _respond_callback(query, "⚠️ Crypto payments are currently disabled.", InlineKeyboardMarkup([[InlineKeyboardButton("⬅ Back", callback_data="dash:store")]]))
+                return
+            inv = await _create_crypto_invoice(user.id, pack)
+            if not inv or not inv.get("invoice_id"):
+                await _respond_callback(
+                    query,
+                    "⚠️ Could not create crypto invoice right now. Please try Telegram Stars or retry shortly.",
+                    InlineKeyboardMarkup([[InlineKeyboardButton("⬅ Back to Store", callback_data="dash:store")]]),
+                )
+                return
+            inv_id = str(inv["invoice_id"])
+            pay_url = inv.get("bot_invoice_url") or inv.get("pay_url") or ""
+            await DB.create_pending_crypto_payment(
+                user_id=user.id,
+                invoice_id=inv_id,
+                pack_id=pack["id"],
+                credits=int(pack["credits"]),
+                usd_amount=float(pack["usd"]),
+            )
+            btn_rows: list[list[InlineKeyboardButton]] = []
+            if _safe_http_url(pay_url):
+                btn_rows.append([InlineKeyboardButton(f"₿ Pay ${pack['usd']:.2f} in CryptoBot", url=pay_url)])
+            btn_rows.append([InlineKeyboardButton("✅ I Paid — Verify Payment", callback_data=f"verify_crypto:{inv_id}")])
+            btn_rows.append([InlineKeyboardButton("⬅ Back to Store", callback_data="dash:store")])
+            await _respond_callback(
+                query,
+                f"₿ <b>Crypto Invoice Created</b>\n\n"
+                f"Pack: <b>{pack['credits']} credits</b> ({html.escape(pack['label'])})\n"
+                f"Amount: <b>${pack['usd']:.2f} USD</b> ({html.escape(CRYPTO_PAY_ASSETS)})\n"
+                f"Invoice ID: <code>{html.escape(inv_id)}</code>\n\n"
+                "1. Tap <b>Pay in CryptoBot</b> to complete payment.\n"
+                "2. Come back and tap <b>✅ I Paid — Verify Payment</b>!",
+                InlineKeyboardMarkup(btn_rows),
+            )
+            return
+        return
+
+    if data.startswith("verify_crypto:"):
+        await query.answer()
+        inv_id = data.split(":", 1)[1].strip()
+        rec = await DB.get_payment_record("crypto_pay", inv_id)
+        if not rec or int(rec["user_id"]) != user.id:
+            await query.answer("Invoice not found.", show_alert=True)
+            return
+        if rec["status"] == "paid":
+            await _respond_callback(
+                query,
+                f"✅ Invoice <code>{html.escape(inv_id)}</code> was already credited (+{rec['credits']} credits).",
+                InlineKeyboardMarkup([[InlineKeyboardButton("🏠 Home Menu", callback_data="dash:home")]]),
+            )
+            return
+        status_str = await _check_crypto_invoice_paid(inv_id)
+        if status_str == "paid":
+            newly_paid, added, new_bal = await DB.mark_crypto_payment_paid(inv_id, user.id)
+            if newly_paid:
+                await _respond_callback(
+                    query,
+                    f"🎉 <b>Crypto Payment Verified!</b>\n\n"
+                    f"Added: <b>+{added} download credits</b>\n"
+                    f"New balance: <b>{new_bal} credits</b>\n\n"
+                    "Send any link anytime to start downloading!",
+                    InlineKeyboardMarkup([[InlineKeyboardButton("🏠 Home Menu", callback_data="dash:home")]]),
+                )
+            else:
+                await _respond_callback(
+                    query,
+                    f"✅ Payment already credited! Balance: <b>{new_bal} credits</b>.",
+                    InlineKeyboardMarkup([[InlineKeyboardButton("🏠 Home Menu", callback_data="dash:home")]]),
+                )
+        elif status_str == "expired":
+            await _respond_callback(
+                query,
+                "⌛ This crypto invoice expired. Please create a new one from the store.",
+                InlineKeyboardMarkup([[InlineKeyboardButton("💎 Buy Credits", callback_data="dash:store")]]),
+            )
+        else:
+            await query.answer("Payment not received yet. Try again in a few seconds!", show_alert=True)
+        return
+
+    if data == "earn:short":
+        await query.answer()
+        await DB.register_user(user.id, user.username, user.first_name)
+        if not await _ensure_user_allowed(update, context, edit_target=query):
+            return
+        if not _is_shortener_active():
+            await query.answer("Ad link unlock is currently disabled.", show_alert=True)
+            return
+        settings = await DB.get_all_settings()
+        reward = max(1, int(settings.get("ad_reward_credits", "1") or "1"))
+        token = await DB.create_ad_session(user.id, "shortener", reward)
+        if not token:
+            await query.answer("Daily ad reward limit reached!", show_alert=True)
+            return
+        claim_url = f"{PUBLIC_BASE_URL}/claim?t={urllib.parse.quote(token, safe='')}"
+        try:
+            short_url = await asyncio.to_thread(_shorten_url_sync, claim_url)
+        except Exception as exc:
+            logger.warning("Shortener API error: %s", exc)
+            short_url = None
+        if not short_url:
+            await _respond_callback(
+                query,
+                "⚠️ Could not generate ad link right now. Please try again later.",
+                InlineKeyboardMarkup([[InlineKeyboardButton("⬅ Back", callback_data="dash:earn")]]),
+            )
+            return
+        await _respond_callback(
+            query,
+            f"🔗 <b>Unlock +{reward} Free Credit(s)</b>\n\n"
+            "Tap the button below and finish the short sponsor page.\n"
+            "Your credits will be added automatically when you reach the final page!\n"
+            "<i>Link expires in 15 minutes.</i>",
+            InlineKeyboardMarkup(
+                [
+                    [InlineKeyboardButton(f"🚀 Open Ad Link (+{reward})", url=short_url)],
+                    [InlineKeyboardButton("⬅ Back", callback_data="dash:earn")],
+                ]
+            ),
+        )
         return
 
     if data.startswith("adm:"):
@@ -3544,7 +4968,7 @@ async def handle_quality_callback(update: Update, context: ContextTypes.DEFAULT_
         ref_link = await _build_referral_link(context, user.id)
         await query.edit_message_text(
             "🎟 <b>No Download Credits Left</b>\n\n"
-            "Invite friends with your referral link to earn free download credits!",
+            "Buy more credits instantly or earn free ones by watching ads / inviting friends!",
             parse_mode=ParseMode.HTML,
             reply_markup=_build_dashboard_keyboard(ref_link, is_admin=False),
         )
@@ -3582,9 +5006,20 @@ async def handle_quality_callback(update: Update, context: ContextTypes.DEFAULT_
             new_credits = await DB.record_download(
                 user.id, req.platform, quality, deduct_credit=not is_admin_user
             )
+            settings = await DB.get_all_settings()
             credit_note = "Unlimited (Admin)" if is_admin_user else f"{new_credits} credits left"
-            done_text = f"✅ <b>Sent!</b> • <i>{credit_note}</i>" + (f"\n<i>{html.escape(note)}</i>" if note else "")
-            await query.edit_message_text(done_text, parse_mode=ParseMode.HTML)
+            done_text = (
+                f"✅ <b>Sent!</b> • <i>{credit_note}</i>"
+                + (f"\n<i>{html.escape(note)}</i>" if note else "")
+                + _get_sponsor_snippet(settings)
+            )
+            done_kb = _append_sponsor_button(InlineKeyboardMarkup([]), settings)
+            await query.edit_message_text(
+                done_text,
+                parse_mode=ParseMode.HTML,
+                reply_markup=done_kb if done_kb.inline_keyboard else None,
+                disable_web_page_preview=True,
+            )
     except Exception as exc:
         logger.exception("Download/upload failed for user=%s url=%s", user.id, req.url)
         try:
@@ -3615,20 +5050,183 @@ def start_health_server_if_needed() -> None:
         return
     port = int(port_str)
 
-    class HealthHandler(BaseHTTPRequestHandler):
-        def do_GET(self) -> None:
-            self.send_response(200)
-            self.send_header("Content-Type", "text/plain")
+    class BotHTTPHandler(BaseHTTPRequestHandler):
+        def _send_html(self, status: int, body: str) -> None:
+            raw = body.encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.send_header("Cache-Control", "no-store")
             self.end_headers()
-            self.wfile.write(b"OK")
+            self.wfile.write(raw)
+
+        def _send_json(self, status: int, payload: dict[str, Any]) -> None:
+            raw = json.dumps(payload).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def do_GET(self) -> None:
+            parsed = urlparse(self.path)
+            path = parsed.path.rstrip("/") or "/"
+            qs = urllib.parse.parse_qs(parsed.query)
+
+            if path in {"/", "/health"}:
+                self.send_response(200)
+                self.send_header("Content-Type", "text/plain")
+                self.end_headers()
+                self.wfile.write(b"OK")
+                return
+
+            if path == "/ad":
+                token = (qs.get("t") or [""])[0].strip()
+                if not token or not (ADSGRAM_BLOCK_ID or MONETAG_ZONE_ID):
+                    self._send_html(
+                        400,
+                        _build_claim_page_html(
+                            False, "Ad Unavailable", "Rewarded ads are not configured yet.", BOT_USERNAME_CACHE
+                        ),
+                    )
+                    return
+                with DB._connect() as conn:
+                    row = conn.execute(
+                        "SELECT reward_credits, claimed, expires_at FROM ad_sessions WHERE token = ? AND kind = 'miniapp'",
+                        (token,),
+                    ).fetchone()
+                if not row or int(row["claimed"]) == 1 or int(row["expires_at"]) < int(time.time()):
+                    self._send_html(
+                        400,
+                        _build_claim_page_html(
+                            False, "Session Expired", "Please reopen Free Credits in Telegram.", BOT_USERNAME_CACHE
+                        ),
+                    )
+                    return
+                self._send_html(200, _build_ad_webapp_html(token, int(row["reward_credits"])))
+                return
+
+            if path == "/ad/s2s":
+                if not ADSGRAM_SECRET:
+                    self._send_json(403, {"ok": False, "error": "s2s_disabled"})
+                    return
+                provided = (qs.get("secret") or [""])[0]
+                if not hmac.compare_digest(provided, ADSGRAM_SECRET):
+                    self._send_json(403, {"ok": False, "error": "invalid_secret"})
+                    return
+                uid_str = (qs.get("userid") or qs.get("user_id") or [""])[0].strip()
+                if not uid_str.isdigit():
+                    self._send_json(400, {"ok": False, "error": "invalid_user"})
+                    return
+                ok, reason, reward, bal = DB.grant_s2s_ad_reward_sync(int(uid_str))
+                if ok:
+                    threading.Thread(
+                        target=_notify_user_credits_sync,
+                        args=(
+                            int(uid_str),
+                            f"🎉 <b>Ad Reward Claimed!</b>\nAdded <b>+{reward} credit(s)</b> • Balance: <b>{bal}</b>",
+                        ),
+                        daemon=True,
+                    ).start()
+                self._send_json(200 if ok else 400, {"ok": ok, "reason": reason, "reward": reward, "credits": bal})
+                return
+
+            if path == "/claim":
+                token = (qs.get("t") or [""])[0].strip()
+                if not token:
+                    self._send_html(
+                        400,
+                        _build_claim_page_html(False, "Invalid Link", "Missing claim token.", BOT_USERNAME_CACHE),
+                    )
+                    return
+                ok, reason, uid, reward, bal = DB.claim_ad_session_sync(token, expected_kind="shortener")
+                if ok:
+                    threading.Thread(
+                        target=_notify_user_credits_sync,
+                        args=(
+                            uid,
+                            f"🎉 <b>Link Unlocked!</b>\nAdded <b>+{reward} free credit(s)</b> • Balance: <b>{bal}</b>",
+                        ),
+                        daemon=True,
+                    ).start()
+                    self._send_html(
+                        200,
+                        _build_claim_page_html(
+                            True,
+                            f"+{reward} Credit(s) Added!",
+                            f"Your new balance is {bal} credits. You can return to Telegram now.",
+                            BOT_USERNAME_CACHE,
+                        ),
+                    )
+                else:
+                    msg_map = {
+                        "already_claimed": "This reward link was already claimed.",
+                        "expired": "This reward link has expired. Generate a new one in the bot.",
+                        "daily_limit": "You already reached today's free credit limit.",
+                    }
+                    self._send_html(
+                        400,
+                        _build_claim_page_html(
+                            False,
+                            "Could Not Claim",
+                            msg_map.get(reason, "Invalid or expired reward link."),
+                            BOT_USERNAME_CACHE,
+                        ),
+                    )
+                return
+
+            self.send_response(404)
+            self.end_headers()
+
+        def do_POST(self) -> None:
+            parsed = urlparse(self.path)
+            if parsed.path.rstrip("/") != "/ad/complete":
+                self.send_response(404)
+                self.end_headers()
+                return
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+            except ValueError:
+                self._send_json(400, {"ok": False, "error": "bad_length"})
+                return
+            if length <= 0 or length > 16384:
+                self._send_json(400, {"ok": False, "error": "bad_body_size"})
+                return
+            try:
+                body = json.loads(self.rfile.read(length).decode("utf-8"))
+            except Exception:
+                self._send_json(400, {"ok": False, "error": "invalid_json"})
+                return
+            token = str(body.get("token") or "").strip()
+            init_data = str(body.get("initData") or "").strip()
+            verified_uid = verify_telegram_init_data(init_data, BOT_TOKEN)
+            if verified_uid is None:
+                self._send_json(403, {"ok": False, "error": "invalid_telegram_auth"})
+                return
+            ok, reason, uid, reward, bal = DB.claim_ad_session_sync(
+                token, expected_user_id=verified_uid, expected_kind="miniapp"
+            )
+            if ok:
+                threading.Thread(
+                    target=_notify_user_credits_sync,
+                    args=(
+                        uid,
+                        f"🎉 <b>Ad Reward Claimed!</b>\nAdded <b>+{reward} free credit(s)</b> • Balance: <b>{bal}</b>",
+                    ),
+                    daemon=True,
+                ).start()
+                self._send_json(200, {"ok": True, "reward": reward, "credits": bal})
+            else:
+                self._send_json(400, {"ok": False, "error": reason})
 
         def log_message(self, format: str, *args: Any) -> None:
             return
 
-    server = HTTPServer(("0.0.0.0", port), HealthHandler)
+    server = ThreadingHTTPServer(("0.0.0.0", port), BotHTTPHandler)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
-    logger.info("Health check server listening on port %d", port)
+    logger.info("HTTP server listening on port %d (health + Mini App ads + claim routes)", port)
 
 
 def main() -> None:
@@ -3638,12 +5236,22 @@ def main() -> None:
     start_health_server_if_needed()
 
     async def _post_init(application: Application) -> None:
+        global BOT_USERNAME_CACHE
         from telegram import BotCommand
+
+        try:
+            me = await application.bot.get_me()
+            if me.username:
+                BOT_USERNAME_CACHE = me.username
+        except TelegramError:
+            pass
 
         try:
             await application.bot.set_my_commands(
                 [
                     BotCommand("start", "Open Drop2link home menu"),
+                    BotCommand("buy", "Buy credits (Stars / Crypto)"),
+                    BotCommand("earn", "Earn free credits"),
                     BotCommand("dashboard", "My account & credits"),
                     BotCommand("referral", "Refer & earn free credits"),
                     BotCommand("history", "Recent download history"),
@@ -3664,6 +5272,8 @@ def main() -> None:
     )
 
     app.add_handler(CommandHandler("start", handle_start))
+    app.add_handler(CommandHandler("buy", handle_buy_cmd))
+    app.add_handler(CommandHandler("earn", handle_earn_cmd))
     app.add_handler(CommandHandler("help", handle_help))
     app.add_handler(CommandHandler("history", handle_history))
     app.add_handler(CommandHandler("dashboard", handle_dashboard))
@@ -3683,6 +5293,8 @@ def main() -> None:
     app.add_handler(CommandHandler("block", handle_block_cmd))
     app.add_handler(CommandHandler("unblock", handle_unblock_cmd))
     app.add_handler(CommandHandler("broadcast", handle_broadcast_cmd))
+    app.add_handler(PreCheckoutQueryHandler(handle_precheckout))
+    app.add_handler(MessageHandler(filters.SUCCESSFUL_PAYMENT, handle_successful_payment))
     app.add_handler(CallbackQueryHandler(handle_quality_callback))
     app.add_handler(
         MessageHandler(
