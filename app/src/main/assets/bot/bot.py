@@ -1249,6 +1249,86 @@ def is_diskwala_url(url: str) -> bool:
     return "diskwala" in host
 
 
+AD_SHORTENER_DOMAINS = (
+    "vipshort.in",
+    "vipshort.com",
+    "gplinks.in",
+    "gplinks.co",
+    "gplinks.com",
+    "shrinkme.io",
+    "shrinkme.ink",
+    "shrinkme.site",
+    "droplink.co",
+    "ouo.io",
+    "ouo.press",
+    "adf.ly",
+    "shorte.st",
+    "vplink.in",
+    "arolinks.com",
+    "adrinolinks.in",
+    "modijiurl.com",
+    "mdiskshortner.link",
+    "indianshortner.com",
+    "earnlinks.in",
+    "linkjust.com",
+    "linksgo.in",
+)
+
+SIMPLE_REDIRECT_SHORTENERS = (
+    "bit.ly",
+    "tinyurl.com",
+    "t.co",
+    "cutt.ly",
+    "is.gd",
+    "rebrand.ly",
+    "rb.gy",
+    "shorturl.at",
+)
+
+
+def is_ad_shortener_url(url: str) -> bool:
+    host = (urlparse(url).hostname or "").lower()
+    return any(host == d or host.endswith(f".{d}") for d in AD_SHORTENER_DOMAINS)
+
+
+def _is_simple_redirect_url(url: str) -> bool:
+    host = (urlparse(url).hostname or "").lower()
+    return any(host == d or host.endswith(f".{d}") for d in SIMPLE_REDIRECT_SHORTENERS)
+
+
+async def _resolve_simple_redirect(url: str, max_hops: int = 5) -> str:
+    """Safely expand simple HTTP redirect shorteners (bit.ly, tinyurl, etc.)."""
+    import httpx
+    from urllib.parse import urljoin
+
+    current = url
+    async with httpx.AsyncClient(
+        timeout=8,
+        follow_redirects=False,
+        headers={"User-Agent": "Mozilla/5.0 (compatible; Drop2linkBot/1.0)"},
+    ) as client:
+        for _ in range(max_hops):
+            if not is_safe_public_url(current):
+                break
+            try:
+                resp = await client.head(current)
+                if resp.status_code not in (301, 302, 303, 307, 308):
+                    resp = await client.get(current)
+                if resp.status_code in (301, 302, 303, 307, 308):
+                    loc = (resp.headers.get("Location") or "").strip()
+                    if not loc:
+                        break
+                    nxt = urljoin(current, loc)
+                    if not is_safe_public_url(nxt):
+                        break
+                    current = nxt
+                    continue
+                break
+            except Exception:
+                break
+    return current
+
+
 def detect_platform(url: str) -> str:
     host = (urlparse(url).hostname or "").lower()
     if "youtube.com" in host or "youtu.be" in host:
@@ -5608,6 +5688,30 @@ async def handle_link(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     if not is_safe_public_url(url):
         await message.reply_text("⚠️ That URL points to an unsupported or private address.")
         return
+
+    if is_ad_shortener_url(url):
+        short_host = (urlparse(url).hostname or "this link").removeprefix("www.")
+        await message.reply_text(
+            f"🔗 <b>Shortened Ad Link Detected</b> (<code>{html.escape(short_host)}</code>)\n\n"
+            "This site uses captcha/ad verification, so the bot cannot bypass it directly.\n\n"
+            "<b>How to download:</b> Open the link in your browser, skip the ad/captcha, copy the final video URL "
+            "(YouTube, Instagram, TeraBox, etc.), and send that link here.",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
+    if _is_simple_redirect_url(url):
+        expanded = await _resolve_simple_redirect(url)
+        if expanded != url and is_safe_public_url(expanded):
+            url = expanded
+            if is_ad_shortener_url(url):
+                short_host = (urlparse(url).hostname or "this link").removeprefix("www.")
+                await message.reply_text(
+                    f"🔗 <b>Shortened Ad Link Detected</b> (<code>{html.escape(short_host)}</code>)\n\n"
+                    "Please open it in your browser first and send the final direct video link here.",
+                    parse_mode=ParseMode.HTML,
+                )
+                return
 
     credits = await DB.get_credits(user.id)
     if user.id not in ADMIN_IDS and credits <= 0:
