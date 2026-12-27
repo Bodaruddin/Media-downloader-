@@ -283,6 +283,8 @@ ADMIN_INPUT_STATE: dict[int, str] = {}
 PENDING_BROADCAST: dict[int, dict[str, Any]] = {}
 DEFAULT_REFERRAL_REWARD: int = max(0, int(os.getenv("REFERRAL_REWARD", "2")))
 REQUIRED_CHANNEL_ENV: str = os.getenv("REQUIRED_CHANNEL", "").strip()
+BOT_BRAND_NAME: str = os.getenv("BOT_BRAND_NAME", "Drop2link").strip() or "Drop2link"
+SUPPORT_USERNAME: str = os.getenv("SUPPORT_USERNAME", "").strip()
 
 
 # ---------------------------------------------------------------------------
@@ -683,6 +685,23 @@ class StatsDB:
                     LIMIT ?
                     """,
                     (limit,),
+                ).fetchall()
+                return [dict(r) for r in rows]
+
+        return await asyncio.to_thread(_op)
+
+    async def get_user_download_history(self, user_id: int, limit: int = 10) -> list[dict[str, Any]]:
+        def _op() -> list[dict[str, Any]]:
+            with self._connect() as conn:
+                rows = conn.execute(
+                    """
+                    SELECT platform, quality, created_at
+                    FROM downloads
+                    WHERE user_id = ?
+                    ORDER BY id DESC
+                    LIMIT ?
+                    """,
+                    (user_id, limit),
                 ).fetchall()
                 return [dict(r) for r in rows]
 
@@ -1950,7 +1969,7 @@ async def _send_join_prompt(
         )
     kb = _build_join_keyboard(join_url)
     if edit:
-        await message_or_query.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=kb)
+        await _respond_callback(message_or_query, text, kb)
     else:
         await message_or_query.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=kb)
 
@@ -1965,7 +1984,7 @@ async def _ensure_user_allowed(
     if await DB.is_blocked(user.id):
         msg = "⛔ <b>Access Denied</b>\n\nYour account has been blocked from using this bot."
         if edit_target:
-            await edit_target.edit_message_text(msg, parse_mode=ParseMode.HTML)
+            await _respond_callback(edit_target, msg, InlineKeyboardMarkup([]))
         elif update.message:
             await update.message.reply_text(msg, parse_mode=ParseMode.HTML)
         return False
@@ -1983,23 +2002,363 @@ async def _ensure_user_allowed(
     return True
 
 
+def _load_card_font(size: int, bold: bool = False) -> Any:
+    from PIL import ImageFont
+
+    candidates = (
+        [
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+            "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+        ]
+        if bold
+        else [
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+            "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+        ]
+    )
+    for path in candidates:
+        if Path(path).is_file():
+            try:
+                return ImageFont.truetype(path, size=size)
+            except OSError:
+                continue
+    return ImageFont.load_default()
+
+
+def render_welcome_card_png(
+    downloads_left: str,
+    total_downloads: int,
+    total_referrals: int,
+    earned_credits: int,
+    brand_name: str = BOT_BRAND_NAME,
+) -> Optional[bytes]:
+    """Render a crisp, high-DPI Drop2link-style Telegram home dashboard card (PNG bytes)."""
+    try:
+        from io import BytesIO
+        from PIL import Image, ImageDraw
+    except ImportError:
+        return None
+
+    try:
+        W, H = 1600, 960
+        img = Image.new("RGBA", (W, H), (225, 236, 255, 255))
+        draw = ImageDraw.Draw(img, "RGBA")
+
+        # Soft Telegram-friendly outer gradient backdrop
+        for y in range(H):
+            t = y / max(1, H - 1)
+            r = int(218 + 20 * t)
+            g = int(233 + 12 * t)
+            b = int(255)
+            draw.line([(0, y), (W, y)], fill=(r, g, b, 255))
+
+        # Main rounded white card with subtle border
+        pad = 28
+        card_box = (pad, pad, W - pad, H - pad)
+        draw.rounded_rectangle(
+            (pad + 6, pad + 10, W - pad + 6, H - pad + 10),
+            radius=58,
+            fill=(70, 95, 190, 32),
+        )
+        draw.rounded_rectangle(
+            card_box,
+            radius=56,
+            fill=(249, 251, 255, 255),
+            outline=(192, 210, 250, 255),
+            width=4,
+        )
+
+        # Clip mask for glossy top-left blue-to-purple wave banner
+        hero = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+        hd = ImageDraw.Draw(hero, "RGBA")
+        wave_w, wave_h = 620, 415
+        for x in range(wave_w):
+            tx = x / max(1, wave_w - 1)
+            r = int(24 + 122 * (tx ** 1.35))
+            g = int(132 - 80 * tx)
+            b = int(255 - 10 * tx)
+            hd.line([(x, 0), (x, wave_h)], fill=(r, g, b, 255))
+        # Carve smooth diagonal/organic bottom-right sweep
+        hd.ellipse((120, 210, 740, 560), fill=(0, 0, 0, 0))
+        hd.ellipse((460, -90, 820, 430), fill=(0, 0, 0, 0))
+        # Soft pink-purple bottom ribbon wave
+        hd.polygon([(0, 300), (140, 285), (340, 345), (560, 250), (0, 410)], fill=(158, 72, 248, 175))
+        hd.ellipse((160, 255, 620, 420), fill=(0, 0, 0, 0))
+
+        card_mask = Image.new("L", (W, H), 0)
+        ImageDraw.Draw(card_mask).rounded_rectangle(card_box, radius=56, fill=255)
+        img = Image.composite(Image.alpha_composite(img, hero), img, card_mask)
+        draw = ImageDraw.Draw(img, "RGBA")
+
+        # Cloud + download arrow logo + purple/pink orbital ring
+        cx, cy = 285, 222
+        # Soft cloud glow shadow
+        draw.ellipse((cx - 175, cy - 115, cx + 175, cy + 125), fill=(255, 255, 255, 75))
+        # Back orbital swoosh
+        draw.arc((cx - 210, cy - 75, cx + 210, cy + 115), start=190, end=340, fill=(104, 152, 255, 235), width=20)
+        # Puffy white cloud
+        cloud_col = (248, 251, 255, 255)
+        draw.ellipse((cx - 140, cy - 30, cx - 25, cy + 92), fill=cloud_col)
+        draw.ellipse((cx + 25, cy - 30, cx + 140, cy + 92), fill=cloud_col)
+        draw.ellipse((cx - 95, cy - 102, cx + 82, cy + 75), fill=cloud_col)
+        draw.rounded_rectangle((cx - 105, cy + 10, cx + 105, cy + 92), radius=38, fill=cloud_col)
+        # Arrow inside cloud
+        arrow_col = (22, 92, 232, 255)
+        draw.rounded_rectangle((cx - 22, cy - 52, cx + 22, cy + 20), radius=10, fill=arrow_col)
+        draw.polygon([(cx - 56, cy + 8), (cx + 56, cy + 8), (cx, cy + 68)], fill=arrow_col)
+        # Front orbital swoosh (purple -> pink gradient feel)
+        draw.arc((cx - 215, cy - 82, cx + 215, cy + 112), start=22, end=168, fill=(154, 62, 245, 245), width=22)
+        draw.arc((cx - 205, cy - 72, cx + 205, cy + 106), start=112, end=168, fill=(224, 92, 224, 240), width=16)
+
+        # Sparkle 4-point stars
+        def draw_star(sx: int, sy: int, sr: int, col: tuple[int, int, int, int]) -> None:
+            pts = [
+                (sx, sy - sr),
+                (sx + sr // 3, sy - sr // 3),
+                (sx + sr, sy),
+                (sx + sr // 3, sy + sr // 3),
+                (sx, sy + sr),
+                (sx - sr // 3, sy + sr // 3),
+                (sx - sr, sy),
+                (sx - sr // 3, sy - sr // 3),
+            ]
+            draw.polygon(pts, fill=col)
+
+        draw_star(138, 128, 22, (255, 255, 255, 240))
+        draw_star(475, 118, 18, (48, 120, 246, 235))
+        draw_star(445, 315, 26, (52, 114, 242, 235))
+        draw_star(115, 305, 15, (255, 255, 255, 210))
+
+        # Top-right Online status pill
+        online_font = _load_card_font(30, bold=True)
+        pill_x1, pill_y1, pill_x2, pill_y2 = 1300, 68, 1515, 134
+        draw.rounded_rectangle(
+            (pill_x1, pill_y1, pill_x2, pill_y2),
+            radius=33,
+            fill=(206, 246, 216, 255),
+            outline=(152, 226, 174, 255),
+            width=3,
+        )
+        draw.ellipse((pill_x1 + 26, pill_y1 + 20, pill_x1 + 52, pill_y1 + 46), fill=(26, 186, 86, 255))
+        draw.text((pill_x1 + 66, pill_y1 + 15), "Online", fill=(20, 74, 42, 255), font=online_font)
+
+        # Headline: "Welcome to" + gradient "Drop2link!"
+        title_sm = _load_card_font(62, bold=True)
+        title_lg = _load_card_font(104, bold=True)
+        sub_font = _load_card_font(32, bold=True)
+        draw.text((665, 122), "Welcome to", fill=(18, 26, 48, 255), font=title_sm)
+
+        brand_label = f"{brand_name}!"
+        bbox = draw.textbbox((0, 0), brand_label, font=title_lg)
+        bw, bh = max(1, bbox[2] - bbox[0]), max(1, bbox[3] - bbox[1])
+        txt_mask = Image.new("L", (bw + 20, bh + 30), 0)
+        ImageDraw.Draw(txt_mask).text((4, 4), brand_label, fill=255, font=title_lg)
+        grad = Image.new("RGBA", (bw + 20, bh + 30), (0, 0, 0, 0))
+        gd = ImageDraw.Draw(grad)
+        for gx in range(bw + 20):
+            tg = gx / max(1, bw + 19)
+            gr = int(28 + 116 * tg)
+            gg = int(106 - 58 * tg)
+            gb = int(252 - 14 * tg)
+            gd.line([(gx, 0), (gx, bh + 30)], fill=(gr, gg, gb, 255))
+        img.paste(grad, (662, 188), txt_mask)
+        draw = ImageDraw.Draw(img, "RGBA")
+
+        # Subtitle pill
+        draw.rounded_rectangle(
+            (658, 314, 1485, 396),
+            radius=41,
+            fill=(230, 239, 255, 255),
+            outline=(198, 214, 252, 255),
+            width=3,
+        )
+        draw.text(
+            (694, 336),
+            "Download your favourite media quickly and easily",
+            fill=(26, 36, 62, 255),
+            font=sub_font,
+        )
+
+        # 2×2 Stat Card Grid
+        num_font = _load_card_font(76, bold=True)
+        lbl_font = _load_card_font(34, bold=True)
+
+        cards = [
+            (72, 442, 774, 626, (226, 240, 255, 255), (168, 206, 252, 255), "arrow", str(downloads_left), "Downloads Left"),
+            (826, 442, 1528, 626, (226, 250, 236, 255), (156, 228, 186, 255), "check", str(total_downloads), "Total Downloads"),
+            (72, 656, 774, 840, (240, 228, 255, 255), (206, 174, 250, 255), "users", str(total_referrals), "Total Referrals"),
+            (826, 656, 1528, 840, (255, 240, 220, 255), (252, 204, 148, 255), "gift", str(earned_credits), "Earned Credits"),
+        ]
+        for x1, y1, x2, y2, fill_c, border_c, icon_type, val, label in cards:
+            draw.rounded_rectangle((x1, y1, x2, y2), radius=38, fill=fill_c, outline=border_c, width=4)
+            icx, icy = x1 + 104, (y1 + y2) // 2
+            if icon_type == "arrow":
+                draw.ellipse((icx - 62, icy - 62, icx + 62, icy + 62), fill=(18, 128, 252, 255))
+                draw.rounded_rectangle((icx - 13, icy - 34, icx + 13, icy + 6), radius=6, fill=(255, 255, 255, 255))
+                draw.polygon([(icx - 32, icy - 2), (icx + 32, icy - 2), (icx, icy + 36)], fill=(255, 255, 255, 255))
+            elif icon_type == "check":
+                draw.ellipse((icx - 62, icy - 62, icx + 62, icy + 62), fill=(24, 198, 92, 255))
+                draw.line([(icx - 28, icy + 2), (icx - 8, icy + 24), (icx + 32, icy - 22)], fill=(255, 255, 255, 255), width=16, joint="curve")
+            elif icon_type == "users":
+                pc = (128, 42, 242, 255)
+                # Left & right silhouettes
+                draw.ellipse((icx - 56, icy - 28, icx - 20, icy + 8), fill=(154, 78, 248, 255))
+                draw.pieslice((icx - 74, icy + 8, icx - 2, icy + 76), 180, 360, fill=(154, 78, 248, 255))
+                draw.ellipse((icx + 20, icy - 28, icx + 56, icy + 8), fill=(154, 78, 248, 255))
+                draw.pieslice((icx + 2, icy + 8, icx + 74, icy + 76), 180, 360, fill=(154, 78, 248, 255))
+                # Center hero silhouette
+                draw.ellipse((icx - 24, icy - 44, icx + 24, icy + 4), fill=pc)
+                draw.pieslice((icx - 48, icy + 2, icx + 48, icy + 84), 180, 360, fill=pc)
+            elif icon_type == "gift":
+                oc = (255, 118, 0, 255)
+                draw.rounded_rectangle((icx - 48, icy - 12, icx + 48, icy + 50), radius=10, fill=oc)
+                draw.rounded_rectangle((icx - 56, icy - 30, icx + 56, icy - 6), radius=8, fill=(255, 138, 20, 255))
+                draw.rectangle((icx - 9, icy - 30, icx + 9, icy + 50), fill=(255, 232, 200, 255))
+                draw.arc((icx - 38, icy - 58, icx + 2, icy - 18), 0, 360, fill=oc, width=10)
+                draw.arc((icx - 2, icy - 58, icx + 38, icy - 18), 0, 360, fill=oc, width=10)
+
+            draw.text((x1 + 210, y1 + 26), val, fill=(16, 26, 52, 255), font=num_font)
+            draw.text((x1 + 210, y1 + 114), label, fill=(44, 58, 90, 255), font=lbl_font)
+
+        # Bottom footer pill matching "Fast • Simple • Reliable | Powered by Drop2link"
+        fx1, fy1, fx2, fy2 = 72, 864, 1528, 916
+        draw.rounded_rectangle(
+            (fx1, fy1, fx2, fy2),
+            radius=26,
+            fill=(232, 224, 255, 255),
+            outline=(206, 194, 248, 255),
+            width=2,
+        )
+        foot_font = _load_card_font(27, bold=True)
+        # Crown icon
+        kx, ky = fx1 + 150, (fy1 + fy2) // 2
+        draw.polygon(
+            [(kx - 18, ky + 12), (kx - 20, ky - 8), (kx - 8, ky + 2), (kx, ky - 14), (kx + 8, ky + 2), (kx + 20, ky - 8), (kx + 18, ky + 12)],
+            fill=(132, 56, 238, 255),
+        )
+        draw.text((fx1 + 195, fy1 + 10), "Fast  •  Simple  •  Reliable", fill=(32, 42, 72, 255), font=foot_font)
+        draw.line([(830, fy1 + 10), (830, fy2 - 10)], fill=(158, 146, 214, 255), width=3)
+        draw.text((878, fy1 + 10), "Powered by", fill=(32, 42, 72, 255), font=foot_font)
+        draw.text((1058, fy1 + 10), brand_name, fill=(102, 46, 228, 255), font=foot_font)
+
+        final = img.resize((800, 480), Image.Resampling.LANCZOS).convert("RGB")
+        buf = BytesIO()
+        final.save(buf, format="PNG", optimize=True)
+        return buf.getvalue()
+    except Exception as exc:
+        logger.warning("Failed to render welcome card PNG: %s", exc)
+        return None
+
+
+def _build_home_keyboard(is_admin: bool = False) -> InlineKeyboardMarkup:
+    """Drop2link Quick Actions inline keyboard matching the screenshot layout."""
+    rows: list[list[InlineKeyboardButton]] = [
+        [InlineKeyboardButton("📥  Download Media  ›", callback_data="dash:download")],
+        [
+            InlineKeyboardButton("👤 My Account", callback_data="dash:account"),
+            InlineKeyboardButton("🎁 Refer & Earn", callback_data="dash:referral"),
+        ],
+        [
+            InlineKeyboardButton("🕘 Download History", callback_data="dash:history"),
+            InlineKeyboardButton("🎧 Help & Support", callback_data="dash:help"),
+        ],
+    ]
+    if is_admin:
+        rows.append([InlineKeyboardButton("🛠 Admin Panel", callback_data="adm:menu")])
+    return InlineKeyboardMarkup(rows)
+
+
 def _build_dashboard_keyboard(ref_link: str, is_admin: bool = False) -> InlineKeyboardMarkup:
     from urllib.parse import quote
 
     rows: list[list[InlineKeyboardButton]] = []
     if ref_link:
-        share_text = quote("Download YouTube, Instagram, TeraBox & more videos fast with this bot!")
+        share_text = quote(f"Download YouTube, Instagram, TeraBox & more fast with {BOT_BRAND_NAME}!")
         share_url = f"https://t.me/share/url?url={quote(ref_link, safe='')}&text={share_text}"
         rows.append([InlineKeyboardButton("🚀 Share Referral Link", url=share_url)])
     rows.append(
         [
             InlineKeyboardButton("🎁 Refer & Earn", callback_data="dash:referral"),
-            InlineKeyboardButton("🔄 Refresh", callback_data="dash:home"),
+            InlineKeyboardButton("🏠 Home Menu", callback_data="dash:home"),
         ]
     )
     if is_admin:
         rows.append([InlineKeyboardButton("🛠 Admin Panel", callback_data="adm:menu")])
     return InlineKeyboardMarkup(rows)
+
+
+async def _send_home_card(
+    target_message: Any,
+    context: ContextTypes.DEFAULT_TYPE,
+    user_id: int,
+    prefix_text: str = "",
+) -> None:
+    row = await DB.get_user(user_id)
+    credits = int(row["credits"]) if row else 0
+    total_dl = int(row["total_downloads"]) if row else 0
+    ref_count = int(row["referral_count"]) if row else 0
+    earned = int(row["earned_credits"]) if row else 0
+    is_admin = user_id in ADMIN_IDS
+    credit_str = "∞" if is_admin else str(credits)
+    kb = _build_home_keyboard(is_admin=is_admin)
+
+    caption = (
+        (f"{prefix_text}\n\n" if prefix_text else "")
+        + f"⚡ <b>Quick Actions</b> — <b>{html.escape(BOT_BRAND_NAME)}</b>\n"
+        "Tap a button below or paste any public video/reel link to start downloading!"
+    )
+
+    png_bytes = await asyncio.to_thread(
+        render_welcome_card_png,
+        credit_str,
+        total_dl,
+        ref_count,
+        earned,
+        BOT_BRAND_NAME,
+    )
+    if png_bytes:
+        await target_message.reply_photo(
+            photo=png_bytes,
+            caption=caption,
+            parse_mode=ParseMode.HTML,
+            reply_markup=kb,
+        )
+        return
+
+    # Fallback text card when Pillow is unavailable
+    credit_label = "Unlimited (Admin)" if is_admin else f"<b>{credits}</b>"
+    fallback_text = (
+        (f"{prefix_text}\n\n" if prefix_text else "")
+        + f"☁️ <b>Welcome to {html.escape(BOT_BRAND_NAME)}!</b>  🟢 <i>Online</i>\n"
+        "<i>Download your favourite media quickly and easily ✨</i>\n\n"
+        f"⬇️ Downloads Left: {credit_label}\n"
+        f"✅ Total Downloads: <b>{total_dl}</b>\n"
+        f"👥 Total Referrals: <b>{ref_count}</b>\n"
+        f"🎁 Earned Credits: <b>{earned}</b>\n\n"
+        "⚡ <b>Quick Actions</b> — Tap a button below or send any link!"
+    )
+    await target_message.reply_text(fallback_text, parse_mode=ParseMode.HTML, reply_markup=kb)
+
+
+async def _respond_callback(
+    query: Any, text: str, kb: InlineKeyboardMarkup, *, prefer_text_message: bool = False
+) -> None:
+    """Safely update either a text message or a photo card's caption."""
+    is_photo = bool(query.message and query.message.photo)
+    if is_photo:
+        if not prefer_text_message and len(text) <= 980:
+            try:
+                await query.edit_message_caption(caption=text, parse_mode=ParseMode.HTML, reply_markup=kb)
+                return
+            except BadRequest:
+                pass
+        if query.message:
+            await query.message.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=kb)
+        return
+    try:
+        await query.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=kb)
+    except BadRequest:
+        pass
 
 
 async def _render_dashboard(
@@ -2013,19 +2372,93 @@ async def _render_dashboard(
     ref_count = int(row["referral_count"]) if row else 0
     earned = int(row["earned_credits"]) if row else 0
     credit_label = "Unlimited (Admin)" if user_id in ADMIN_IDS else f"<b>{credits}</b>"
+    uname = f"@{html.escape(row['username'])}" if row and row.get("username") else "—"
+    name = html.escape((row.get("first_name") if row else None) or "User")
 
     text = (
-        "📊 <b>Your Dashboard</b>\n\n"
-        f"🎟 Remaining downloads: {credit_label}\n"
-        f"📥 Total downloads: <b>{total_dl}</b>\n"
-        f"👥 Successful referrals: <b>{ref_count}</b>\n"
-        f"💰 Earned credits: <b>{earned}</b>\n"
-        f"🎁 Reward per referral: <b>+{settings['referral_reward']} credit(s)</b>\n\n"
-        f"🔗 <b>Your Referral Link:</b>\n"
-        f"<code>{html.escape(ref_link or 'Unavailable')}</code>\n\n"
-        "<i>Share your link — once a new friend starts the bot (and joins the channel if required), credits are added automatically!</i>"
+        f"👤 <b>My Account — {html.escape(BOT_BRAND_NAME)}</b>\n\n"
+        f"Name: <b>{name}</b> ({uname})\n"
+        f"ID: <code>{user_id}</code>\n\n"
+        f"⬇️ Downloads Left: {credit_label}\n"
+        f"✅ Total Downloads: <b>{total_dl}</b>\n"
+        f"👥 Total Referrals: <b>{ref_count}</b>\n"
+        f"🎁 Earned Credits: <b>{earned}</b>\n"
+        f"💎 Reward/Referral: <b>+{settings['referral_reward']} credit(s)</b>\n\n"
+        f"🔗 <code>{html.escape(ref_link or 'Unavailable')}</code>"
     )
     return text, _build_dashboard_keyboard(ref_link, is_admin=user_id in ADMIN_IDS)
+
+
+async def _render_download_guide() -> tuple[str, InlineKeyboardMarkup]:
+    text = (
+        f"📥 <b>Download Media — {html.escape(BOT_BRAND_NAME)}</b>\n\n"
+        "Just <b>paste any public link</b> right into this chat!\n\n"
+        "<b>Supported Platforms:</b>\n"
+        "• YouTube, Shorts &amp; Music (Best–360p / MP3)\n"
+        "• Instagram Reels, Posts &amp; Photo Carousels\n"
+        "• TeraBox, TikTok, X (Twitter), Facebook, Reddit &amp; 1,000+ more\n\n"
+        f"📦 Max file size: <b>{MAX_FILE_SIZE_MB:.0f} MB</b> (Telegram limit)\n"
+        "<i>1 credit is deducted only after a successful download.</i>"
+    )
+    kb = InlineKeyboardMarkup(
+        [
+            [InlineKeyboardButton("🎁 Earn Free Credits", callback_data="dash:referral")],
+            [InlineKeyboardButton("🏠 Home Menu", callback_data="dash:home")],
+        ]
+    )
+    return text, kb
+
+
+async def _render_history_view(user_id: int) -> tuple[str, InlineKeyboardMarkup]:
+    rows = await DB.get_user_download_history(user_id, limit=10)
+    if not rows:
+        body = "<i>No downloads yet. Paste any link to get started!</i>"
+    else:
+        lines = []
+        for idx, item in enumerate(rows, start=1):
+            plat = html.escape(str(item["platform"]))
+            qual = html.escape(QUALITY_OPTIONS.get(str(item["quality"]), str(item["quality"])))
+            ts = str(item["created_at"])[:16].replace("T", " ")
+            lines.append(f"{idx}. <b>{plat}</b> ({qual}) • <code>{ts} UTC</code>")
+        body = "\n".join(lines)
+
+    text = f"🕘 <b>Download History (Last 10)</b>\n\n{body}"
+    kb = InlineKeyboardMarkup(
+        [
+            [InlineKeyboardButton("📥 Download Media", callback_data="dash:download")],
+            [InlineKeyboardButton("🏠 Home Menu", callback_data="dash:home")],
+        ]
+    )
+    return text, kb
+
+
+async def _render_help_view(is_admin: bool = False) -> tuple[str, InlineKeyboardMarkup]:
+    support_line = (
+        f"\n💬 Support: {html.escape(SUPPORT_USERNAME)}"
+        if SUPPORT_USERNAME
+        else "\n💬 Need help? Contact the bot admin."
+    )
+    text = (
+        f"🎧 <b>Help &amp; Support — {html.escape(BOT_BRAND_NAME)}</b>\n\n"
+        "1. Paste a public video/reel/post link\n"
+        "2. Pick your preferred quality or MP3\n"
+        "3. Wait for progress to hit 100% and enjoy!\n\n"
+        "<b>Commands:</b>\n"
+        "• /start — Home card &amp; quick actions\n"
+        "• /dashboard — My account &amp; credits\n"
+        "• /referral — Your referral link\n"
+        "• /history — Recent downloads\n"
+        "• /myid — Show your Telegram ID"
+        + support_line
+    )
+    rows: list[list[InlineKeyboardButton]] = [
+        [InlineKeyboardButton("🏠 Home Menu", callback_data="dash:home")],
+    ]
+    if SUPPORT_USERNAME.startswith("@"):
+        rows.insert(0, [InlineKeyboardButton("💬 Contact Support", url=f"https://t.me/{SUPPORT_USERNAME.lstrip('@')}")])
+    if is_admin:
+        rows.append([InlineKeyboardButton("🛠 Admin Panel", callback_data="adm:menu")])
+    return text, InlineKeyboardMarkup(rows)
 
 
 async def _render_referral_view(
@@ -2040,19 +2473,19 @@ async def _render_referral_view(
 
     from urllib.parse import quote
 
-    share_text = quote("Download YouTube, Instagram, TeraBox & more videos easily!")
+    share_text = quote(f"Download YouTube, Instagram, TeraBox & more easily with {BOT_BRAND_NAME}!")
     share_url = f"https://t.me/share/url?url={quote(ref_link, safe='')}&text={share_text}" if ref_link else ""
     text = (
         "🎁 <b>Refer &amp; Earn Free Download Credits!</b>\n\n"
         f"Invite friends with your unique link and earn <b>+{reward} download credit(s)</b> for every new user who joins!\n\n"
-        f"👥 Successful referrals: <b>{ref_count}</b>\n"
-        f"💰 Credits earned: <b>{earned}</b>\n\n"
+        f"👥 Total referrals: <b>{ref_count}</b>\n"
+        f"💰 Earned credits: <b>{earned}</b>\n\n"
         f"🔗 <b>Your Link:</b>\n<code>{html.escape(ref_link or 'Unavailable')}</code>"
     )
     rows: list[list[InlineKeyboardButton]] = []
     if share_url:
         rows.append([InlineKeyboardButton("🚀 Share Link on Telegram", url=share_url)])
-    rows.append([InlineKeyboardButton("📊 Back to Dashboard", callback_data="dash:home")])
+    rows.append([InlineKeyboardButton("🏠 Home Menu", callback_data="dash:home")])
     return text, InlineKeyboardMarkup(rows)
 
 
@@ -2166,7 +2599,7 @@ async def handle_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         if arg.startswith("ref_") and arg[4:].isdigit():
             referrer_id = int(arg[4:])
 
-    user_row = await DB.register_user(user.id, user.username, user.first_name, referred_by=referrer_id)
+    await DB.register_user(user.id, user.username, user.first_name, referred_by=referrer_id)
     if await DB.is_blocked(user.id):
         await update.message.reply_text(
             "⛔ <b>Access Denied</b>\n\nYour account has been blocked from using this bot.",
@@ -2177,32 +2610,29 @@ async def handle_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     if not await _ensure_user_allowed(update, context):
         return
 
-    credits = int(user_row["credits"])
-    settings = await DB.get_all_settings()
-    ref_link = await _build_referral_link(context, user.id)
-    credit_display = "Unlimited (Admin)" if user.id in ADMIN_IDS else f"<b>{credits}</b>"
-
-    text = (
-        "👋 <b>Welcome to Media Downloader Bot!</b>\n\n"
-        "Send me any public link and I'll fetch it for you in your chosen quality.\n\n"
-        "<b>Supported Platforms:</b>\n"
-        "• YouTube, Shorts &amp; Music\n"
-        "• Instagram Reels, Videos &amp; Photo Carousels\n"
-        "• TeraBox, TikTok, X (Twitter), Facebook, Reddit &amp; 1,000+ more\n\n"
-        f"🎟 Your download credits: {credit_display}\n"
-        f"🎁 Invite a friend → <b>+{settings['referral_reward']} free credits</b>\n"
-        f"📦 Max file size: <b>{MAX_FILE_SIZE_MB:.0f} MB</b> (Telegram Bot API limit)\n\n"
-        "Commands: /dashboard • /referral • /quota • /help • /admin"
-    )
-    await update.message.reply_text(
-        text,
-        parse_mode=ParseMode.HTML,
-        reply_markup=_build_dashboard_keyboard(ref_link, is_admin=user.id in ADMIN_IDS),
-    )
+    await _send_home_card(update.message, context, user.id)
 
 
 async def handle_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    await handle_start(update, context)
+    user = update.effective_user
+    if not user or not update.message:
+        return
+    await DB.register_user(user.id, user.username, user.first_name)
+    if not await _ensure_user_allowed(update, context):
+        return
+    text, kb = await _render_help_view(is_admin=user.id in ADMIN_IDS)
+    await update.message.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=kb)
+
+
+async def handle_history(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    user = update.effective_user
+    if not user or not update.message:
+        return
+    await DB.register_user(user.id, user.username, user.first_name)
+    if not await _ensure_user_allowed(update, context):
+        return
+    text, kb = await _render_history_view(user.id)
+    await update.message.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=kb)
 
 
 async def handle_dashboard(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -2930,12 +3360,8 @@ async def handle_quality_callback(update: Update, context: ContextTypes.DEFAULT_
         reward_info = await DB.award_pending_referral(user.id)
         if reward_info:
             await _notify_referrer(context, reward_info[0], reward_info[1], user.first_name or "A friend")
-        text, kb = await _render_dashboard(context, user.id)
-        await query.edit_message_text(
-            "✅ <b>Verified! Welcome aboard.</b>\nSend any link anytime to download!\n\n" + text,
-            parse_mode=ParseMode.HTML,
-            reply_markup=kb,
-        )
+        if query.message:
+            await _send_home_card(query.message, context, user.id, prefix_text="✅ <b>Membership Verified!</b>")
         return
 
     if data.startswith("dash:"):
@@ -2943,18 +3369,32 @@ async def handle_quality_callback(update: Update, context: ContextTypes.DEFAULT_
         await DB.register_user(user.id, user.username, user.first_name)
         if not await _ensure_user_allowed(update, context, edit_target=query):
             return
-        if data == "dash:referral":
+        if data == "dash:home":
+            if query.message:
+                await _send_home_card(query.message, context, user.id)
+            return
+        if data == "dash:download":
+            text, kb = await _render_download_guide()
+        elif data == "dash:history":
+            text, kb = await _render_history_view(user.id)
+        elif data == "dash:help":
+            text, kb = await _render_help_view(is_admin=user.id in ADMIN_IDS)
+        elif data == "dash:referral":
             text, kb = await _render_referral_view(context, user.id)
         else:
             text, kb = await _render_dashboard(context, user.id)
-        try:
-            await query.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=kb)
-        except BadRequest:
-            pass
+        await _respond_callback(query, text, kb)
         return
 
     if data.startswith("adm:"):
         await query.answer()
+        if query.message and query.message.photo:
+            if user.id not in ADMIN_IDS:
+                await query.answer("Admin only.", show_alert=True)
+                return
+            text, kb = await _render_admin_home()
+            await query.message.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=kb)
+            return
         await _handle_admin_callback(update, context, data)
         return
 
@@ -3089,15 +3529,35 @@ def main() -> None:
 
     start_health_server_if_needed()
 
+    async def _post_init(application: Application) -> None:
+        from telegram import BotCommand
+
+        try:
+            await application.bot.set_my_commands(
+                [
+                    BotCommand("start", "Open Drop2link home menu"),
+                    BotCommand("dashboard", "My account & credits"),
+                    BotCommand("referral", "Refer & earn free credits"),
+                    BotCommand("history", "Recent download history"),
+                    BotCommand("help", "Help & support"),
+                    BotCommand("myid", "Show your Telegram ID"),
+                    BotCommand("admin", "Admin control panel"),
+                ]
+            )
+        except TelegramError as exc:
+            logger.warning("Could not set bot commands menu: %s", exc)
+
     app = (
         Application.builder()
         .token(BOT_TOKEN)
         .concurrent_updates(True)
+        .post_init(_post_init)
         .build()
     )
 
     app.add_handler(CommandHandler("start", handle_start))
     app.add_handler(CommandHandler("help", handle_help))
+    app.add_handler(CommandHandler("history", handle_history))
     app.add_handler(CommandHandler("dashboard", handle_dashboard))
     app.add_handler(CommandHandler("referral", handle_referral))
     app.add_handler(CommandHandler("quota", handle_quota))
