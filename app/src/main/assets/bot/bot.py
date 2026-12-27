@@ -83,6 +83,7 @@ COOKIES_B64: str = os.getenv("COOKIES_B64", "").strip()
 PROXY_URL: Optional[str] = os.getenv("PROXY_URL") or None
 TERABOX_COOKIE: str = os.getenv("TERABOX_COOKIE", "").strip()
 TERABOX_API_URL: str = os.getenv("TERABOX_API_URL", "").strip()
+INSTAGRAM_COOKIE: str = os.getenv("INSTAGRAM_COOKIE", "").strip()
 MAX_CONCURRENT_DOWNLOADS: int = max(1, int(os.getenv("MAX_CONCURRENT_DOWNLOADS", "3")))
 PENDING_TTL_SECONDS: int = 900  # 15 minutes
 PROGRESS_EDIT_INTERVAL: float = 1.6  # seconds between progress edits
@@ -164,6 +165,79 @@ def resolve_writable_cookies_file() -> Optional[str]:
                 logger.warning("Could not copy cookies file %s: %s", candidate, exc)
                 return candidate
     return None
+
+
+def resolve_instagram_cookies_file() -> Optional[str]:
+    """Return a Netscape cookies file authenticated for Instagram, if available."""
+    raw = INSTAGRAM_COOKIE.strip().strip('"').strip("'").replace("\n", "").replace("\r", "")
+    if raw and raw.lower() != "sessionid":
+        pairs: list[tuple[str, str]] = []
+        parts = [p.strip() for p in raw.split(";") if p.strip()]
+        is_cookie_header = any(
+            re.match(r"^[A-Za-z_][A-Za-z0-9_.-]{0,31}=\S", p) for p in parts
+        )
+        if is_cookie_header:
+            for item in parts:
+                if "=" not in item:
+                    continue
+                name, val = item.split("=", 1)
+                name = name.strip()
+                val = val.strip().strip('"').strip("'")
+                if name and val:
+                    pairs.append((name, val))
+        else:
+            # Treat entire value as raw sessionid (preserves base64 trailing '=' padding)
+            pairs.append(("sessionid", raw))
+
+        if pairs:
+            normalized_pairs: list[tuple[str, str]] = []
+            seen_names: set[str] = set()
+            session_val = ""
+            for name, val in pairs:
+                if name == "sessionid":
+                    if ":" in val and "%" not in val:
+                        val = val.replace(":", "%3A")
+                    session_val = val
+                normalized_pairs.append((name, val))
+                seen_names.add(name)
+
+            # Instagram API endpoints often require ds_user_id alongside sessionid
+            if session_val and "ds_user_id" not in seen_names:
+                uid = re.split(r"%3[aA]|:", session_val, maxsplit=1)[0]
+                if uid.isdigit() and len(uid) >= 5:
+                    normalized_pairs.append(("ds_user_id", uid))
+
+            expiry = int(time.time()) + 30 * 86400
+            lines = ["# Netscape HTTP Cookie File"]
+            for name, val in normalized_pairs:
+                lines.append(f".instagram.com\tTRUE\t/\tTRUE\t{expiry}\t{name}\t{val}")
+            target = Path(tempfile.gettempdir()) / "tgdl_ig_cookies.txt"
+            try:
+                target.write_text("\n".join(lines) + "\n", encoding="utf-8")
+                return str(target)
+            except OSError as exc:
+                logger.warning("Failed to write Instagram cookies temp file: %s", exc)
+    elif raw.lower() == "sessionid":
+        logger.warning("INSTAGRAM_COOKIE is set to placeholder 'sessionid'; paste the actual cookie value.")
+
+    cookie_path = resolve_writable_cookies_file()
+    has_rows, _, ig_auth = inspect_cookies_file(cookie_path)
+    if cookie_path and has_rows and ig_auth:
+        return cookie_path
+    return None
+
+
+def _is_instagram_url(url: str) -> bool:
+    host = (urlparse(url).hostname or "").lower()
+    return "instagram.com" in host or "instagr.am" in host
+
+
+def _normalize_instagram_url(url: str) -> str:
+    """Strip tracking query params (igsh, utm_*) from Instagram links."""
+    if not _is_instagram_url(url):
+        return url
+    parsed = urlparse(url)
+    return f"{parsed.scheme}://{parsed.netloc}{parsed.path}"
 
 ADMIN_IDS: set[int] = {
     int(part.strip())
@@ -459,6 +533,20 @@ def friendly_error_message(exc: Exception, is_admin: bool = False) -> str:
         msg = "⚙️ YouTube player extraction failed. Redeploy using the updated Dockerfile (latest yt-dlp + Deno)."
     elif "requested format is not available" in raw or "no video formats" in raw or "page needs to be reloaded" in raw:
         msg = "🎬 YouTube didn't return playable formats (often caused by expired cookies or an IP check). Try refreshing cookies.txt."
+    elif (
+        "401" in raw
+        or "unauthorized" in raw
+        or "empty media response" in raw
+        or "login_required" in raw
+        or "accounts/login" in raw
+        or "redirect to login" in raw
+        or (("instagram" in raw or "gallery-dl" in raw) and ("login" in raw or "csrf" in raw or "auth" in raw or "checkpoint" in raw or "rate" in raw))
+    ):
+        msg = (
+            "📸 Instagram blocked this request (login required on cloud servers).\n\n"
+            "Fix: add INSTAGRAM_COOKIE (your Instagram sessionid cookie) in Render → Environment, "
+            "or include a logged-in instagram.com sessionid in cookies.txt, then redeploy."
+        )
     elif "login" in raw or "cookies" in raw or "requested content is not available" in raw:
         msg = "🔐 This platform requires login cookies to access this post. Add cookies.txt in Render → Secret Files."
     elif "live event" in raw or "is live" in raw:
@@ -471,6 +559,11 @@ def friendly_error_message(exc: Exception, is_admin: bool = False) -> str:
         msg = "⏳ Rate-limited by the source platform. Please try again in a minute."
     elif "removed" in raw or "deleted" in raw or "404" in raw:
         msg = "🗑️ This media was deleted or is no longer available."
+    elif "instagram" in raw or "gallery-dl" in raw:
+        msg = (
+            "📸 Instagram couldn't extract this post.\n\n"
+            "Make sure the post is public, or add INSTAGRAM_COOKIE (your sessionid cookie) in Render → Environment."
+        )
     else:
         msg = "❌ Download failed. Please verify the link is public and try again."
 
@@ -489,7 +582,7 @@ def cleanup_temp_dir(path: Path) -> None:
         logger.warning("Cleanup warning for %s: %s", path, exc)
 
 
-def base_ydl_opts() -> dict[str, Any]:
+def base_ydl_opts(url: str = "") -> dict[str, Any]:
     opts: dict[str, Any] = {
         "quiet": True,
         "no_warnings": True,
@@ -508,10 +601,15 @@ def base_ydl_opts() -> dict[str, Any]:
             )
         },
     }
-    cookie_path = resolve_writable_cookies_file()
-    has_rows, yt_auth, ig_auth = inspect_cookies_file(cookie_path)
-    if cookie_path and has_rows and (yt_auth or ig_auth):
-        opts["cookiefile"] = cookie_path
+    if url and _is_instagram_url(url):
+        ig_cookie_path = resolve_instagram_cookies_file()
+        if ig_cookie_path:
+            opts["cookiefile"] = ig_cookie_path
+    else:
+        cookie_path = resolve_writable_cookies_file()
+        has_rows, yt_auth, ig_auth = inspect_cookies_file(cookie_path)
+        if cookie_path and has_rows and (yt_auth or ig_auth):
+            opts["cookiefile"] = cookie_path
     if PROXY_URL:
         opts["proxy"] = PROXY_URL
     return opts
@@ -1088,16 +1186,17 @@ async def extract_media_info(url: str) -> dict[str, Any]:
         }
 
     def _inspect() -> dict[str, Any]:
+        target_url = _normalize_instagram_url(url)
         strategies = YOUTUBE_CLIENT_STRATEGIES if _is_youtube_url(url) else [None]
         last_exc: Optional[Exception] = None
         for clients in strategies:
-            opts = base_ydl_opts()
+            opts = base_ydl_opts(target_url)
             opts["extract_flat"] = False
             if clients is not None:
                 opts["extractor_args"] = {"youtube": {"player_client": clients}}
             try:
                 with yt_dlp.YoutubeDL(opts) as ydl:
-                    info = ydl.extract_info(url, download=False)
+                    info = ydl.extract_info(target_url, download=False)
                     if not info:
                         raise ValueError("No media metadata returned")
                     entries = info.get("entries")
@@ -1127,8 +1226,13 @@ async def extract_media_info(url: str) -> dict[str, Any]:
     try:
         return await asyncio.to_thread(_inspect)
     except yt_dlp.utils.DownloadError as exc:
-        # Instagram photo carousels often fail yt-dlp extraction; let gallery-dl handle them.
-        if ENABLE_GALLERY_DL and "instagram.com" in url.lower():
+        low = str(exc).lower()
+        # Hard auth/privacy/rate-limit errors won't succeed in gallery-dl either without IG cookies.
+        auth_blocked = any(
+            tok in low
+            for tok in ("empty media response", "login_required", "401", "unauthorized", "private", "rate-limit", "429")
+        )
+        if ENABLE_GALLERY_DL and _is_instagram_url(url) and not (auth_blocked and not resolve_instagram_cookies_file()):
             return {
                 "title": "Instagram Post / Carousel",
                 "duration": None,
@@ -1147,34 +1251,40 @@ async def download_instagram_carousel(
     if not shutil.which("gallery-dl"):
         raise RuntimeError("gallery-dl is not installed on the server.")
 
+    clean_url = _normalize_instagram_url(url)
     cmd = [
         "gallery-dl",
         "--quiet",
         "--directory",
         str(target_dir),
     ]
-    cookie_path = resolve_writable_cookies_file()
-    if cookie_path:
-        cmd.extend(["--cookies", cookie_path])
-    cmd.append(url)
+    ig_cookie_path = resolve_instagram_cookies_file()
+    if ig_cookie_path:
+        cmd.extend(["--cookies", ig_cookie_path])
+    cmd.append(clean_url)
 
-    await progress_callback(25.0, "Fetching carousel media...")
+    await progress_callback(25.0, "Fetching Instagram media...")
     proc = await asyncio.create_subprocess_exec(
         *cmd,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
     )
-    _, stderr = await asyncio.wait_for(proc.communicate(), timeout=120)
+    stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=120)
     if proc.returncode != 0:
-        msg = stderr.decode("utf-8", errors="ignore").strip()
-        raise RuntimeError(msg or "gallery-dl failed to download carousel")
+        err_text = stderr.decode("utf-8", errors="ignore").strip()
+        out_text = stdout.decode("utf-8", errors="ignore").strip()
+        detail = err_text or out_text or f"gallery-dl exit {proc.returncode}"
+        raise RuntimeError(f"Instagram gallery-dl error: {detail}")
 
     files = sorted(
         p for p in target_dir.rglob("*")
         if p.is_file() and p.suffix.lower() in (IMAGE_EXTS | VIDEO_EXTS)
     )
     if not files:
-        raise RuntimeError("No downloadable photos or videos found in this post.")
+        has_ig = bool(ig_cookie_path)
+        raise RuntimeError(
+            f"Instagram gallery-dl returned no media files (ig_auth={has_ig})."
+        )
     await progress_callback(100.0, f"Fetched {len(files)} items")
     return files
 
@@ -1213,7 +1323,8 @@ async def download_media(
         return await download_instagram_carousel(url, target_dir, edit_progress)
 
     def _run_yt_dlp() -> list[Path]:
-        opts = base_ydl_opts()
+        target_url = _normalize_instagram_url(url)
+        opts = base_ydl_opts(target_url)
         opts["outtmpl"] = str(target_dir / "%(title).60s_%(id)s.%(ext)s")
         opts["noplaylist"] = quality != "carousel"
         opts["format"] = build_format_string("best" if quality == "carousel" else quality)
@@ -1260,7 +1371,7 @@ async def download_media(
                 attempt_opts["extractor_args"] = {"youtube": {"player_client": clients}}
             try:
                 with yt_dlp.YoutubeDL(attempt_opts) as ydl:
-                    ydl.extract_info(url, download=True)
+                    ydl.extract_info(target_url, download=True)
                 last_exc = None
                 break
             except yt_dlp.utils.DownloadError as exc:
@@ -1718,23 +1829,26 @@ def main() -> None:
     app.add_error_handler(handle_error)
 
     cookie_path = resolve_writable_cookies_file()
-    has_rows, yt_auth, ig_auth = inspect_cookies_file(cookie_path)
+    has_rows, yt_auth, _ = inspect_cookies_file(cookie_path)
+    ig_cookie_path = resolve_instagram_cookies_file()
+    ig_auth = bool(ig_cookie_path)
     logger.info(
-        "Bot started | daily_limit=%d | max_mb=%.1f | admins=%s | cookies=%s | yt_auth=%s | ig_auth=%s",
+        "Bot started | daily_limit=%d | max_mb=%.1f | admins=%s | cookies=%s | yt_auth=%s | ig_auth=%s | ig_env=%s",
         DAILY_LIMIT,
         MAX_FILE_SIZE_MB,
         sorted(ADMIN_IDS),
         bool(cookie_path and has_rows),
         yt_auth,
         ig_auth,
+        bool(INSTAGRAM_COOKIE and INSTAGRAM_COOKIE.strip().lower() != "sessionid"),
     )
     if cookie_path and not yt_auth:
         logger.warning(
             "cookies.txt found, but missing logged-in YouTube cookies (LOGIN_INFO/SAPISID/__Secure-1PSID)."
         )
-    if cookie_path and not ig_auth:
+    if not ig_auth:
         logger.warning(
-            "cookies.txt found, but missing logged-in Instagram cookie (sessionid)."
+            "Missing logged-in Instagram cookie (set INSTAGRAM_COOKIE=sessionid or include instagram.com sessionid in cookies.txt)."
         )
     app.run_polling(allowed_updates=Update.ALL_TYPES, drop_pending_updates=True)
 
