@@ -311,6 +311,7 @@ ADSGRAM_BLOCK_ID: str = os.getenv("ADSGRAM_BLOCK_ID", "").strip()
 ADSGRAM_SECRET: str = os.getenv("ADSGRAM_SECRET", "").strip()
 ADSGRAM_DEBUG: bool = os.getenv("ADSGRAM_DEBUG", "false").lower() == "true"
 MONETAG_ZONE_ID: str = os.getenv("MONETAG_ZONE_ID", "").strip()
+AD_PROVIDER: str = os.getenv("AD_PROVIDER", "auto").strip().lower()
 SHORTENER_API_URL: str = os.getenv("SHORTENER_API_URL", "").strip()
 SHORTENER_API_KEY: str = os.getenv("SHORTENER_API_KEY", "").strip()
 BOT_USERNAME_CACHE: str = ""
@@ -482,6 +483,7 @@ class StatsDB:
                 "crypto_enabled": "1",
                 "ad_reward_credits": "1",
                 "ad_daily_limit": "5",
+                "ad_primary_provider": "auto",
                 "sponsor_enabled": "0",
                 "sponsor_text": "",
                 "sponsor_btn_label": "",
@@ -3412,16 +3414,66 @@ def _notify_user_credits_sync(user_id: int, text: str) -> None:
         pass
 
 
-def _build_ad_webapp_html(token: str, reward_credits: int) -> str:
+_VALID_AD_PROVIDERS = ("auto", "monetag", "both", "adsgram")
+
+
+def _resolve_ad_provider_mode(db_setting: str = "auto") -> tuple[str, str, bool]:
+    """Return (effective_mode, primary_provider, allow_fallback).
+
+    In 'auto' mode, prefer Monetag alone whenever MONETAG_ZONE_ID is set so an
+    unapproved/inactive AdsGram block cannot trigger AdsGram's blocking alert popup.
+    """
+    db_mode = (db_setting or "auto").strip().lower()
+    env_mode = (AD_PROVIDER or "auto").strip().lower()
+    if db_mode in _VALID_AD_PROVIDERS and db_mode != "auto":
+        mode = db_mode
+    elif env_mode in _VALID_AD_PROVIDERS and env_mode != "auto":
+        mode = env_mode
+    else:
+        mode = "auto"
+
+    has_m = bool(MONETAG_ZONE_ID)
+    has_a = bool(ADSGRAM_BLOCK_ID)
+    if not has_m and not has_a:
+        return mode, "none", False
+
+    if mode == "monetag":
+        return mode, ("monetag" if has_m else "adsgram"), False
+    if mode == "adsgram":
+        return mode, ("adsgram" if has_a else "monetag"), False
+    if mode == "both":
+        if has_m and has_a:
+            return mode, "monetag", True
+        return mode, ("monetag" if has_m else "adsgram"), False
+    # auto: Monetag first without loading unapproved AdsGram popup SDK
+    return mode, ("monetag" if has_m else "adsgram"), False
+
+
+def _ad_provider_label(mode: str, primary: str, allow_fallback: bool) -> str:
+    if primary == "none":
+        return "Unconfigured"
+    if allow_fallback:
+        return "Monetag → AdsGram"
+    if mode == "auto" and MONETAG_ZONE_ID and ADSGRAM_BLOCK_ID:
+        return "Auto (Monetag)"
+    return "Monetag" if primary == "monetag" else "AdsGram"
+
+
+def _build_ad_webapp_html(token: str, reward_credits: int, provider_setting: str = "auto") -> str:
     safe_brand = html.escape(BOT_BRAND_NAME)
     safe_token_js = json.dumps(token)
-    safe_adsgram_id_js = json.dumps(ADSGRAM_BLOCK_ID)
+    _, primary, allow_fallback = _resolve_ad_provider_mode(provider_setting)
+    load_adsgram = bool(ADSGRAM_BLOCK_ID) and (primary == "adsgram" or allow_fallback)
+    load_monetag = bool(MONETAG_ZONE_ID) and (primary == "monetag" or allow_fallback)
+    safe_adsgram_id_js = json.dumps(ADSGRAM_BLOCK_ID if load_adsgram else "")
     safe_adsgram_debug_js = "true" if ADSGRAM_DEBUG else "false"
-    safe_monetag_id_js = json.dumps(MONETAG_ZONE_ID)
-    adsgram_script = '<script src="https://sad.adsgram.ai/js/sad.min.js"></script>' if ADSGRAM_BLOCK_ID else ""
+    safe_monetag_id_js = json.dumps(MONETAG_ZONE_ID if load_monetag else "")
+    safe_primary_js = json.dumps(primary)
+    safe_fallback_js = "true" if allow_fallback else "false"
+    adsgram_script = '<script src="https://sad.adsgram.ai/js/sad.min.js"></script>' if load_adsgram else ""
     monetag_script = (
         f'<script src="https://libtl.com/sdk.js" data-zone="{html.escape(MONETAG_ZONE_ID)}" data-sdk="show_{html.escape(MONETAG_ZONE_ID)}"></script>'
-        if MONETAG_ZONE_ID
+        if load_monetag
         else ""
     )
     return f"""<!DOCTYPE html>
@@ -3460,7 +3512,7 @@ def _build_ad_webapp_html(token: str, reward_credits: int) -> str:
     box-shadow: 0 8px 24px rgba(124,58,237,0.35);
   }}
   button:disabled {{ opacity: 0.6; cursor: not-allowed; }}
-  .status {{ margin-top: 16px; font-size: 14px; color: #e2e8f0; min-height: 20px; line-height: 1.4; }}
+  .status {{ margin-top: 16px; font-size: 14px; color: #e2e8f0; min-height: 20px; line-height: 1.4; word-break: break-word; }}
 </style>
 </head>
 <body>
@@ -3478,42 +3530,45 @@ def _build_ad_webapp_html(token: str, reward_credits: int) -> str:
   const ADSGRAM_ID = {safe_adsgram_id_js};
   const ADSGRAM_DEBUG = {safe_adsgram_debug_js};
   const MONETAG_ID = {safe_monetag_id_js};
+  const PRIMARY_PROVIDER = {safe_primary_js};
+  const ALLOW_FALLBACK = {safe_fallback_js};
   const btn = document.getElementById("watchBtn");
   const statusEl = document.getElementById("status");
   let adController = null;
   let claimed = false;
+  let fallbackActive = false;
 
-  if (ADSGRAM_ID && window.Adsgram) {{
-    try {{
-      adController = window.Adsgram.init({{
-        blockId: String(ADSGRAM_ID),
-        debug: ADSGRAM_DEBUG,
-        debugBannerType: "RewardedVideo"
+  function initAdsgram() {{
+    if (!ADSGRAM_ID || !window.Adsgram || adController) return adController;
+    const opts = {{ blockId: String(ADSGRAM_ID), debug: ADSGRAM_DEBUG }};
+    if (ADSGRAM_DEBUG) opts.debugBannerType = "RewardedVideo";
+    adController = window.Adsgram.init(opts);
+    if (adController && typeof adController.addEventListener === "function") {{
+      adController.addEventListener("onBannerNotFound", () => {{
+        if (!claimed && !fallbackActive) {{
+          statusEl.textContent = "⚠️ AdsGram: No ads available right now. Check block approval or retry.";
+          btn.disabled = false;
+        }}
       }});
-      if (adController && typeof adController.addEventListener === "function") {{
-        adController.addEventListener("onBannerNotFound", () => {{
-          if (!claimed) {{
-            statusEl.textContent = "No ads available right now. Check block approval or try again later.";
-            btn.disabled = false;
-          }}
-        }});
-        adController.addEventListener("onError", (ev) => {{
-          if (!claimed) {{
-            const msg = (ev && (ev.description || ev.message)) || "Ad load error";
-            statusEl.textContent = "⚠️ " + msg;
-            btn.disabled = false;
-          }}
-        }});
-        adController.addEventListener("onSkip", () => {{
-          if (!claimed) {{
-            statusEl.textContent = "Ad skipped before completion. Try again to earn credits.";
-            btn.disabled = false;
-          }}
-        }});
-      }}
-    }} catch (initErr) {{
-      statusEl.textContent = "⚠️ Init error: " + ((initErr && initErr.message) || String(initErr));
+      adController.addEventListener("onError", (ev) => {{
+        if (!claimed && !fallbackActive) {{
+          const msg = (ev && (ev.description || ev.message)) || "Ad load error";
+          statusEl.textContent = "⚠️ AdsGram: " + msg;
+          btn.disabled = false;
+        }}
+      }});
+      adController.addEventListener("onSkip", () => {{
+        if (!claimed && !fallbackActive) {{
+          statusEl.textContent = "AdsGram: Ad skipped before completion. Try again to earn credits.";
+          btn.disabled = false;
+        }}
+      }});
     }}
+    return adController;
+  }}
+
+  if (PRIMARY_PROVIDER === "adsgram" && ADSGRAM_ID && window.Adsgram) {{
+    try {{ initAdsgram(); }} catch (e) {{}}
   }}
 
   async function claimReward() {{
@@ -3538,65 +3593,94 @@ def _build_ad_webapp_html(token: str, reward_credits: int) -> str:
     }}
   }}
 
-  function withTimeout(promise, ms) {{
+  function withTimeout(promise, ms, label) {{
     return Promise.race([
       promise,
-      new Promise((_, reject) => setTimeout(() => reject({{ description: "Ad timed out (slow connection or block still pending approval)." }}), ms))
+      new Promise((_, reject) => setTimeout(() => reject({{ description: label + " timed out (slow connection or zone still activating)." }}), ms))
     ]);
   }}
 
   async function runMonetagAd() {{
-    if (!MONETAG_ID || typeof window["show_" + MONETAG_ID] !== "function") {{
-      throw {{ description: "Monetag SDK not ready yet. Please retry in a moment." }};
+    if (!MONETAG_ID) {{
+      throw {{ description: "Monetag: Zone ID is not configured." }};
     }}
-    statusEl.textContent = "Loading sponsor ad...";
-    const mRes = await withTimeout(window["show_" + MONETAG_ID](), 25000);
-    if (mRes && mRes.reward_event_type && mRes.reward_event_type !== "valued") {{
-      throw {{ description: "Please finish watching the ad to claim credits." }};
+    if (typeof window["show_" + MONETAG_ID] !== "function") {{
+      throw {{ description: "Monetag: SDK blocked or failed to load (turn off Private DNS / ad blocker and verify MONETAG_ZONE_ID)." }};
     }}
-    await claimReward();
+    statusEl.textContent = "Loading Monetag ad...";
+    try {{
+      const mRes = await withTimeout(window["show_" + MONETAG_ID](), 25000, "Monetag");
+      if (mRes && mRes.reward_event_type && mRes.reward_event_type !== "valued") {{
+        throw {{ description: "Please finish watching the ad to claim credits." }};
+      }}
+      await claimReward();
+    }} catch (err) {{
+      const msg = (err && (err.description || err.message)) || String(err || "No ad available");
+      throw {{ description: msg.startsWith("Monetag:") ? msg : ("Monetag: " + msg) }};
+    }}
+  }}
+
+  async function runAdsgramAd() {{
+    if (!ADSGRAM_ID) {{
+      throw {{ description: "AdsGram: Block ID is not configured." }};
+    }}
+    if (!window.Adsgram) {{
+      throw {{ description: "AdsGram: SDK blocked or failed to load (turn off Private DNS / ad blocker)." }};
+    }}
+    statusEl.textContent = "Loading AdsGram ad...";
+    try {{
+      const ctrl = initAdsgram();
+      const res = await withTimeout(ctrl.show(), 20000, "AdsGram");
+      if (res && res.done === false) {{
+        throw {{ description: res.description || "Ad was not completed." }};
+      }}
+      await claimReward();
+    }} catch (err) {{
+      const msg = (err && (err.description || err.message)) || String(err || "No ad available");
+      throw {{ description: msg.startsWith("AdsGram:") ? msg : ("AdsGram: " + msg) }};
+    }}
   }}
 
   async function startAd() {{
     btn.disabled = true;
-    statusEl.textContent = "Loading ad...";
+    fallbackActive = false;
     try {{
-      if (ADSGRAM_ID) {{
+      if (PRIMARY_PROVIDER === "monetag") {{
         try {{
-          if (!window.Adsgram) {{
-            throw {{ description: "AdsGram SDK failed to load." }};
-          }}
-          if (!adController) {{
-            adController = window.Adsgram.init({{
-              blockId: String(ADSGRAM_ID),
-              debug: ADSGRAM_DEBUG,
-              debugBannerType: "RewardedVideo"
-            }});
-          }}
-          const res = await withTimeout(adController.show(), 20000);
-          if (res && res.done === false) {{
-            throw {{ description: res.description || "Ad was not completed." }};
-          }}
-          await claimReward();
+          await runMonetagAd();
           return;
-        }} catch (agErr) {{
-          // Automatically fall back to Monetag if configured and AdsGram is unavailable/pending
-          if (MONETAG_ID && typeof window["show_" + MONETAG_ID] === "function") {{
+        }} catch (mErr) {{
+          if (ALLOW_FALLBACK && ADSGRAM_ID) {{
+            fallbackActive = true;
+            statusEl.textContent = "⚠️ " + mErr.description + " Trying AdsGram...";
+            await runAdsgramAd();
+            return;
+          }}
+          throw mErr;
+        }}
+      }} else if (PRIMARY_PROVIDER === "adsgram") {{
+        try {{
+          await runAdsgramAd();
+          return;
+        }} catch (aErr) {{
+          if (ALLOW_FALLBACK && MONETAG_ID) {{
+            fallbackActive = true;
+            statusEl.textContent = "⚠️ " + aErr.description + " Trying Monetag...";
             await runMonetagAd();
             return;
           }}
-          throw agErr;
+          throw aErr;
         }}
-      }} else if (MONETAG_ID) {{
-        await runMonetagAd();
       }} else {{
-        statusEl.textContent = "Ad SDK not ready yet. Please retry in a moment.";
+        statusEl.textContent = "No ad provider configured yet.";
         btn.disabled = false;
       }}
     }} catch (err) {{
       const desc = (err && (err.description || err.message)) || "No ad available or ad closed early.";
       statusEl.textContent = "⚠️ " + desc;
       btn.disabled = false;
+    }} finally {{
+      fallbackActive = false;
     }}
   }}
 </script>
@@ -3854,11 +3938,8 @@ async def _render_admin_monetization() -> tuple[str, InlineKeyboardMarkup]:
         if crypto_ready
         else "⚪ Set OXAPAY_API_KEY or NOWPAYMENTS_API_KEY"
     )
-    active_ad_label = (
-        "AdsGram + Monetag"
-        if (ADSGRAM_BLOCK_ID and MONETAG_ZONE_ID)
-        else ("AdsGram" if ADSGRAM_BLOCK_ID else "Monetag")
-    )
+    ad_mode, ad_primary, ad_fallback = _resolve_ad_provider_mode(settings.get("ad_primary_provider", "auto"))
+    active_ad_label = _ad_provider_label(ad_mode, ad_primary, ad_fallback)
     miniapp_status = (
         f"🟢 Ready ({active_ad_label})"
         if miniapp_ready
@@ -4827,19 +4908,25 @@ async def _handle_admin_callback(update: Update, context: ContextTypes.DEFAULT_T
         settings = await DB.get_all_settings()
         reward = settings.get("ad_reward_credits", "1")
         dlimit = settings.get("ad_daily_limit", "5")
+        ad_mode, ad_primary, ad_fallback = _resolve_ad_provider_mode(settings.get("ad_primary_provider", "auto"))
+        mode_label = _ad_provider_label(ad_mode, ad_primary, ad_fallback)
+        zone_warn = " ⚠️ (must be digits only!)" if (MONETAG_ZONE_ID and not MONETAG_ZONE_ID.isdigit()) else ""
         base = PUBLIC_BASE_URL or "https://YOUR-RENDER-URL.onrender.com"
         await query.edit_message_text(
             "📺 <b>Rewarded Ads &amp; Shortener Setup</b>\n\n"
             f"Reward per completion: <b>+{html.escape(reward)} credit(s)</b>\n"
-            f"Daily cap per user: <b>{html.escape(dlimit)}</b>\n\n"
+            f"Daily cap per user: <b>{html.escape(dlimit)}</b>\n"
+            f"Active mode: <b>{html.escape(mode_label)}</b> (<code>{html.escape(ad_mode)}</code>)\n\n"
+            f"<b>Monetag:</b> {'🟢 Set' if MONETAG_ZONE_ID else '⚪ Unset'}{zone_warn} (<code>MONETAG_ZONE_ID</code>)\n"
             f"<b>AdsGram:</b> {'🟢 Set' if ADSGRAM_BLOCK_ID else '⚪ Unset'} (<code>ADSGRAM_BLOCK_ID</code>)\n"
-            f"<b>Monetag:</b> {'🟢 Set' if MONETAG_ZONE_ID else '⚪ Unset'} (<code>MONETAG_ZONE_ID</code>)\n"
             f"<b>Shortener:</b> {'🟢 Set' if _is_shortener_active() else '⚪ Unset'} (<code>SHORTENER_API_URL</code> + <code>SHORTENER_API_KEY</code>)\n\n"
             f"<b>Mini App URL:</b> <code>{html.escape(base)}/ad</code>\n"
-            f"<b>AdsGram S2S URL:</b>\n<code>{html.escape(base)}/ad/s2s?userid=[userId]&amp;secret=YOUR_ADSGRAM_SECRET</code>",
+            f"<b>AdsGram S2S URL:</b>\n<code>{html.escape(base)}/ad/s2s?userid=[userId]&amp;secret=YOUR_ADSGRAM_SECRET</code>\n\n"
+            "<i>Tip: Keep mode on Auto or Monetag while AdsGram block is pending moderation so no AdsgramError popup appears.</i>",
             parse_mode=ParseMode.HTML,
             reply_markup=InlineKeyboardMarkup(
                 [
+                    [InlineKeyboardButton(f"🔀 Switch Provider: {mode_label}", callback_data="adm:ad_provider")],
                     [
                         InlineKeyboardButton("✏️ Reward Amount", callback_data="adm:ad_reward"),
                         InlineKeyboardButton("✏️ Daily Limit", callback_data="adm:ad_limit"),
@@ -4848,6 +4935,15 @@ async def _handle_admin_callback(update: Update, context: ContextTypes.DEFAULT_T
                 ]
             ),
         )
+        return
+
+    if action == "adm:ad_provider":
+        cur = (await DB.get_setting("ad_primary_provider", "auto") or "auto").strip().lower()
+        order = list(_VALID_AD_PROVIDERS)
+        idx = order.index(cur) if cur in order else 0
+        nxt = order[(idx + 1) % len(order)]
+        await DB.set_setting("ad_primary_provider", nxt)
+        await _handle_admin_callback(update, context, "adm:ads")
         return
 
     if action == "adm:ad_reward":
@@ -5384,6 +5480,7 @@ def start_health_server_if_needed() -> None:
                         "SELECT reward_credits, claimed, expires_at FROM ad_sessions WHERE token = ? AND kind = 'miniapp'",
                         (token,),
                     ).fetchone()
+                    provider_setting = DB._get_setting_sync(conn, "ad_primary_provider", "auto")
                 if not row or int(row["claimed"]) == 1 or int(row["expires_at"]) < int(time.time()):
                     self._send_html(
                         400,
@@ -5392,7 +5489,7 @@ def start_health_server_if_needed() -> None:
                         ),
                     )
                     return
-                self._send_html(200, _build_ad_webapp_html(token, int(row["reward_credits"])))
+                self._send_html(200, _build_ad_webapp_html(token, int(row["reward_credits"]), provider_setting))
                 return
 
             if path == "/ad/s2s":
