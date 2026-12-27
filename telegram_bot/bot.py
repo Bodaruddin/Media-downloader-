@@ -323,6 +323,9 @@ ADSGRAM_DEBUG: bool = os.getenv("ADSGRAM_DEBUG", "false").lower() == "true"
 MONETAG_ZONE_ID: str = os.getenv("MONETAG_ZONE_ID", "").strip()
 MONETAG_SDK_URL: str = os.getenv("MONETAG_SDK_URL", "https://libtl.com/sdk.js").strip() or "https://libtl.com/sdk.js"
 AD_PROVIDER: str = os.getenv("AD_PROVIDER", "auto").strip().lower()
+SPONSOR_TEXT_ENV: str = os.getenv("SPONSOR_TEXT", "").strip()
+SPONSOR_BTN_LABEL_ENV: str = os.getenv("SPONSOR_BTN_LABEL", "").strip()
+SPONSOR_BTN_URL_ENV: str = os.getenv("SPONSOR_BTN_URL", "").strip()
 SHORTENER_API_URL: str = os.getenv("SHORTENER_API_URL", "").strip()
 SHORTENER_API_KEY: str = os.getenv("SHORTENER_API_KEY", "").strip()
 BOT_USERNAME_CACHE: str = ""
@@ -495,10 +498,10 @@ class StatsDB:
                 "ad_reward_credits": "1",
                 "ad_daily_limit": "5",
                 "ad_primary_provider": "auto",
-                "sponsor_enabled": "0",
-                "sponsor_text": "",
-                "sponsor_btn_label": "",
-                "sponsor_btn_url": "",
+                "sponsor_enabled": "1" if SPONSOR_TEXT_ENV else "0",
+                "sponsor_text": SPONSOR_TEXT_ENV[:280],
+                "sponsor_btn_label": SPONSOR_BTN_LABEL_ENV[:40],
+                "sponsor_btn_url": SPONSOR_BTN_URL_ENV,
                 "credit_packs": json.dumps(DEFAULT_CREDIT_PACKS),
             }
             for key, value in defaults.items():
@@ -506,6 +509,29 @@ class StatsDB:
                     "INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)",
                     (key, value),
                 )
+
+            if SPONSOR_TEXT_ENV:
+                cur_sp_row = conn.execute(
+                    "SELECT value FROM settings WHERE key = 'sponsor_text'"
+                ).fetchone()
+                cur_sp = str(cur_sp_row["value"]).strip() if cur_sp_row else ""
+                if not cur_sp:
+                    conn.execute(
+                        "UPDATE settings SET value = ? WHERE key = 'sponsor_text'",
+                        (SPONSOR_TEXT_ENV[:280],),
+                    )
+                    conn.execute(
+                        "UPDATE settings SET value = '1' WHERE key = 'sponsor_enabled'"
+                    )
+                    if SPONSOR_BTN_LABEL_ENV and SPONSOR_BTN_URL_ENV:
+                        conn.execute(
+                            "UPDATE settings SET value = ? WHERE key = 'sponsor_btn_label'",
+                            (SPONSOR_BTN_LABEL_ENV[:40],),
+                        )
+                        conn.execute(
+                            "UPDATE settings SET value = ? WHERE key = 'sponsor_btn_url'",
+                            (SPONSOR_BTN_URL_ENV,),
+                        )
 
             # Re-seed empty channel rows from env vars (important on ephemeral Render Free disks)
             if env_channel:
@@ -1108,6 +1134,86 @@ class StatsDB:
                 return token
 
         return await asyncio.to_thread(_op)
+
+    def create_or_get_miniapp_ad_session_sync(
+        self,
+        user_id: int,
+        username: Optional[str] = None,
+        first_name: Optional[str] = None,
+        ttl_seconds: int = 900,
+    ) -> dict[str, Any]:
+        """Ensure user exists, check daily cap, and issue a fresh single-use miniapp ad token."""
+        now_ep = int(time.time())
+        now_iso = self._now()
+        token = secrets.token_urlsafe(18)
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            u = conn.execute("SELECT credits FROM users WHERE user_id = ?", (user_id,)).fetchone()
+            if not u:
+                default_limit = max(
+                    0,
+                    int(self._get_setting_sync(conn, "default_download_limit", str(DAILY_LIMIT)) or DAILY_LIMIT),
+                )
+                conn.execute(
+                    """
+                    INSERT INTO users (
+                        user_id, username, first_name, first_seen, last_seen,
+                        credits, is_blocked, referred_by, referral_rewarded,
+                        referral_count, earned_credits, total_downloads
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, 0, NULL, 0, 0, 0, 0)
+                    """,
+                    (user_id, username, first_name, now_iso, now_iso, default_limit),
+                )
+                credits = default_limit
+            else:
+                credits = int(u["credits"])
+                conn.execute(
+                    "UPDATE users SET last_seen = ? WHERE user_id = ?",
+                    (now_iso, user_id),
+                )
+            reward = max(1, int(self._get_setting_sync(conn, "ad_reward_credits", "1") or "1"))
+            daily_limit = max(0, int(self._get_setting_sync(conn, "ad_daily_limit", "5") or "5"))
+            used_today = self._count_ad_rewards_today_sync(conn, user_id)
+            if daily_limit <= 0 or used_today >= daily_limit:
+                return {
+                    "ok": False,
+                    "error": "daily_limit",
+                    "reward": reward,
+                    "usedToday": used_today,
+                    "dailyLimit": daily_limit,
+                    "credits": credits,
+                }
+            conn.execute(
+                """
+                INSERT INTO ad_sessions (token, user_id, kind, reward_credits, created_at, expires_at, claimed)
+                VALUES (?, ?, 'miniapp', ?, ?, ?, 0)
+                """,
+                (token, user_id, reward, now_ep, now_ep + ttl_seconds),
+            )
+            return {
+                "ok": True,
+                "token": token,
+                "reward": reward,
+                "usedToday": used_today,
+                "dailyLimit": daily_limit,
+                "credits": credits,
+            }
+
+    def get_user_ad_status_sync(self, user_id: int) -> dict[str, Any]:
+        """Return current user's ad reward progress and credit balance."""
+        with self._connect() as conn:
+            u = conn.execute("SELECT credits FROM users WHERE user_id = ?", (user_id,)).fetchone()
+            credits = int(u["credits"]) if u else 0
+            reward = max(1, int(self._get_setting_sync(conn, "ad_reward_credits", "1") or "1"))
+            daily_limit = max(0, int(self._get_setting_sync(conn, "ad_daily_limit", "5") or "5"))
+            used_today = self._count_ad_rewards_today_sync(conn, user_id) if user_id else 0
+            return {
+                "reward": reward,
+                "usedToday": used_today,
+                "dailyLimit": daily_limit,
+                "credits": credits,
+            }
 
     def claim_ad_session_sync(
         self, token: str, expected_user_id: Optional[int] = None, expected_kind: Optional[str] = None
@@ -3926,8 +4032,10 @@ def _shorten_url_sync(target_url: str) -> Optional[str]:
     return None
 
 
-def verify_telegram_init_data(init_data: str, bot_token: str, max_age_seconds: int = 3600) -> Optional[int]:
-    """Verify Telegram WebApp initData HMAC-SHA256 signature and return verified user_id."""
+def verify_telegram_init_data_user(
+    init_data: str, bot_token: str, max_age_seconds: int = 3600
+) -> Optional[dict[str, Any]]:
+    """Verify Telegram WebApp initData HMAC-SHA256 signature and return verified user dict."""
     if not init_data or not bot_token:
         return None
     try:
@@ -3949,9 +4057,20 @@ def verify_telegram_init_data(init_data: str, bot_token: str, max_age_seconds: i
         if not user_json:
             return None
         user_obj = json.loads(user_json)
-        return int(user_obj["id"])
+        uid = int(user_obj["id"])
+        return {
+            "id": uid,
+            "username": user_obj.get("username"),
+            "first_name": user_obj.get("first_name"),
+        }
     except Exception:
         return None
+
+
+def verify_telegram_init_data(init_data: str, bot_token: str, max_age_seconds: int = 3600) -> Optional[int]:
+    """Verify Telegram WebApp initData HMAC-SHA256 signature and return verified user_id."""
+    user_obj = verify_telegram_init_data_user(init_data, bot_token, max_age_seconds=max_age_seconds)
+    return int(user_obj["id"]) if user_obj else None
 
 
 def _notify_user_credits_sync(user_id: int, text: str) -> None:
@@ -4016,7 +4135,13 @@ def _ad_provider_label(mode: str, primary: str, allow_fallback: bool) -> str:
     return "Monetag" if primary == "monetag" else "AdsGram"
 
 
-def _build_ad_webapp_html(token: str, reward_credits: int, provider_setting: str = "auto") -> str:
+def _build_ad_webapp_html(
+    token: str,
+    reward_credits: int,
+    provider_setting: str = "auto",
+    daily_limit: int = 0,
+    used_today: int = 0,
+) -> str:
     safe_brand = html.escape(BOT_BRAND_NAME)
     safe_token_js = json.dumps(token)
     _, primary, allow_fallback = _resolve_ad_provider_mode(provider_setting)
@@ -4027,6 +4152,9 @@ def _build_ad_webapp_html(token: str, reward_credits: int, provider_setting: str
     safe_monetag_id_js = json.dumps(MONETAG_ZONE_ID if load_monetag else "")
     safe_primary_js = json.dumps(primary)
     safe_fallback_js = "true" if allow_fallback else "false"
+    safe_reward = max(1, int(reward_credits))
+    safe_limit = max(0, int(daily_limit))
+    safe_used = max(0, int(used_today))
     adsgram_script = '<script src="https://sad.adsgram.ai/js/sad.min.js"></script>' if load_adsgram else ""
     monetag_sdk = MONETAG_SDK_URL if MONETAG_SDK_URL.startswith(("http://", "https://")) else "https://libtl.com/sdk.js"
     monetag_script = (
@@ -4034,6 +4162,7 @@ def _build_ad_webapp_html(token: str, reward_credits: int, provider_setting: str
         if load_monetag
         else ""
     )
+    meta_text = f"Today: {safe_used} / {safe_limit} ads" if safe_limit > 0 else "Watch ads to earn free credits"
     return f"""<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -4062,7 +4191,12 @@ def _build_ad_webapp_html(token: str, reward_credits: int, provider_setting: str
     margin-bottom: 14px;
   }}
   h1 {{ font-size: 24px; margin: 4px 0 8px; }}
-  p {{ color: #cbd5e1; font-size: 15px; line-height: 1.45; margin: 0 0 22px; }}
+  p {{ color: #cbd5e1; font-size: 15px; line-height: 1.45; margin: 0 0 12px; }}
+  .meta {{
+    display: inline-block; padding: 5px 12px; border-radius: 999px;
+    background: rgba(255,255,255,0.08); color: #cbd5e1; font-size: 12px; font-weight: 600;
+    margin-bottom: 18px;
+  }}
   button {{
     width: 100%; border: 0; border-radius: 14px; padding: 15px 18px;
     font-size: 16px; font-weight: 700; color: #fff; cursor: pointer;
@@ -4070,31 +4204,84 @@ def _build_ad_webapp_html(token: str, reward_credits: int, provider_setting: str
     box-shadow: 0 8px 24px rgba(124,58,237,0.35);
   }}
   button:disabled {{ opacity: 0.6; cursor: not-allowed; }}
+  .secondary {{
+    margin-top: 10px; background: rgba(255,255,255,0.1);
+    box-shadow: none; font-size: 14px; padding: 11px 16px; color: #e2e8f0;
+  }}
   .status {{ margin-top: 16px; font-size: 14px; color: #e2e8f0; min-height: 20px; line-height: 1.4; word-break: break-word; }}
 </style>
 </head>
 <body>
   <div class="card">
-    <div class="badge">+{int(reward_credits)} Free Credit(s)</div>
+    <div class="badge" id="rewardBadge">+{safe_reward} Free Credit(s)</div>
     <h1>{safe_brand}</h1>
-    <p>Watch a short sponsor ad to unlock <b>+{int(reward_credits)} download credit(s)</b> instantly.</p>
+    <p id="subtitle">Watch a short sponsor ad to unlock <b>+{safe_reward} download credit(s)</b> instantly.</p>
+    <div class="meta" id="metaInfo">{html.escape(meta_text)}</div>
     <button id="watchBtn" onclick="startAd()">Watch Ad &amp; Claim</button>
+    <button id="closeBtn" class="secondary" onclick="closeApp()" style="display:none;">Back to {safe_brand}</button>
     <div class="status" id="status">Ready when you are.</div>
   </div>
 <script>
   const tg = window.Telegram && window.Telegram.WebApp;
   if (tg) {{ tg.ready(); tg.expand(); }}
-  const SESSION_TOKEN = {safe_token_js};
+  let sessionToken = {safe_token_js};
   const ADSGRAM_ID = {safe_adsgram_id_js};
   const ADSGRAM_DEBUG = {safe_adsgram_debug_js};
   const MONETAG_ID = {safe_monetag_id_js};
   const PRIMARY_PROVIDER = {safe_primary_js};
   const ALLOW_FALLBACK = {safe_fallback_js};
+  let rewardCredits = {safe_reward};
+  let dailyLimit = {safe_limit};
+  let usedToday = {safe_used};
   const btn = document.getElementById("watchBtn");
+  const closeBtn = document.getElementById("closeBtn");
+  const badgeEl = document.getElementById("rewardBadge");
+  const subtitleEl = document.getElementById("subtitle");
+  const metaEl = document.getElementById("metaInfo");
   const statusEl = document.getElementById("status");
   let adController = null;
   let claimed = false;
+  let isBusy = false;
   let fallbackActive = false;
+
+  if (tg) {{ closeBtn.style.display = "block"; }}
+
+  function closeApp() {{
+    if (tg) tg.close();
+  }}
+
+  function isDailyLimitReached() {{
+    return dailyLimit > 0 && usedToday >= dailyLimit;
+  }}
+
+  function updateProgressUI(reward, used, limit) {{
+    if (typeof reward === "number" && reward > 0) {{
+      rewardCredits = reward;
+      badgeEl.textContent = "+" + rewardCredits + " Free Credit(s)";
+      subtitleEl.innerHTML = "Watch a short sponsor ad to unlock <b>+" + rewardCredits + " download credit(s)</b> instantly.";
+    }}
+    if (typeof used === "number" && !Number.isNaN(used)) usedToday = used;
+    if (typeof limit === "number" && !Number.isNaN(limit)) dailyLimit = limit;
+    if (dailyLimit > 0) {{
+      metaEl.textContent = "Today: " + usedToday + " / " + dailyLimit + " ads";
+    }}
+  }}
+
+  function enableWatchButton(label) {{
+    if (isDailyLimitReached()) {{
+      btn.textContent = "Daily Limit Reached";
+      btn.disabled = true;
+    }} else {{
+      if (label) btn.textContent = label;
+      btn.disabled = false;
+    }}
+  }}
+
+  if (isDailyLimitReached()) {{
+    btn.textContent = "Daily Limit Reached";
+    btn.disabled = true;
+    statusEl.textContent = "✅ You completed today's ads (" + usedToday + "/" + dailyLimit + "). Come back tomorrow!";
+  }}
 
   function initAdsgram() {{
     if (!ADSGRAM_ID || !window.Adsgram || adController) return adController;
@@ -4105,20 +4292,20 @@ def _build_ad_webapp_html(token: str, reward_credits: int, provider_setting: str
       adController.addEventListener("onBannerNotFound", () => {{
         if (!claimed && !fallbackActive) {{
           statusEl.textContent = "⚠️ AdsGram: No ads available right now. Check block approval or retry.";
-          btn.disabled = false;
+          enableWatchButton();
         }}
       }});
       adController.addEventListener("onError", (ev) => {{
         if (!claimed && !fallbackActive) {{
           const msg = (ev && (ev.description || ev.message)) || "Ad load error";
           statusEl.textContent = "⚠️ AdsGram: " + msg;
-          btn.disabled = false;
+          enableWatchButton();
         }}
       }});
       adController.addEventListener("onSkip", () => {{
         if (!claimed && !fallbackActive) {{
           statusEl.textContent = "AdsGram: Ad skipped before completion. Try again to earn credits.";
-          btn.disabled = false;
+          enableWatchButton();
         }}
       }});
     }}
@@ -4129,6 +4316,40 @@ def _build_ad_webapp_html(token: str, reward_credits: int, provider_setting: str
     try {{ initAdsgram(); }} catch (e) {{}}
   }}
 
+  async function ensureFreshSession() {{
+    if (sessionToken) return true;
+    const initData = tg ? (tg.initData || "") : "";
+    if (!initData) {{
+      throw {{ description: "Please open this page inside Telegram to earn credits." }};
+    }}
+    statusEl.textContent = "Preparing next ad...";
+    const resp = await fetch("/ad/session", {{
+      method: "POST",
+      headers: {{"Content-Type": "application/json"}},
+      body: JSON.stringify({{ initData }})
+    }});
+    const data = await resp.json();
+    updateProgressUI(
+      data.reward !== undefined ? Number(data.reward) : undefined,
+      data.usedToday !== undefined ? Number(data.usedToday) : undefined,
+      data.dailyLimit !== undefined ? Number(data.dailyLimit) : undefined
+    );
+    if (!data.ok) {{
+      if (data.error === "daily_limit") {{
+        btn.textContent = "Daily Limit Reached";
+        btn.disabled = true;
+        statusEl.textContent = "✅ Daily limit reached (" + usedToday + "/" + dailyLimit + "). Come back tomorrow!";
+        return false;
+      }}
+      if (data.error === "invalid_telegram_auth") {{
+        throw {{ description: "Please reopen this Mini App from Telegram (session check expired)." }};
+      }}
+      throw {{ description: data.error || "Could not start a new ad session." }};
+    }}
+    sessionToken = data.token;
+    return true;
+  }}
+
   async function claimReward() {{
     if (claimed) return;
     claimed = true;
@@ -4137,17 +4358,40 @@ def _build_ad_webapp_html(token: str, reward_credits: int, provider_setting: str
     const resp = await fetch("/ad/complete", {{
       method: "POST",
       headers: {{"Content-Type": "application/json"}},
-      body: JSON.stringify({{ token: SESSION_TOKEN, initData }})
+      body: JSON.stringify({{ token: sessionToken, initData }})
     }});
     const data = await resp.json();
+    updateProgressUI(
+      data.reward !== undefined ? Number(data.reward) : undefined,
+      data.usedToday !== undefined ? Number(data.usedToday) : undefined,
+      data.dailyLimit !== undefined ? Number(data.dailyLimit) : undefined
+    );
     if (data.ok) {{
-      statusEl.textContent = "✅ +" + data.reward + " credit(s) added! Balance: " + data.credits;
-      btn.textContent = "Claimed!";
-      setTimeout(() => {{ if (tg) tg.close(); }}, 1500);
+      sessionToken = "";
+      claimed = false;
+      if (isDailyLimitReached()) {{
+        statusEl.textContent = "🎉 +" + data.reward + " credit(s) added! Balance: " + data.credits + " • Daily limit reached (" + usedToday + "/" + dailyLimit + ").";
+        btn.textContent = "Daily Limit Reached";
+        btn.disabled = true;
+      }} else {{
+        statusEl.textContent = "✅ +" + data.reward + " credit(s) added! Balance: " + data.credits + (dailyLimit > 0 ? (" • Today: " + usedToday + "/" + dailyLimit) : "");
+        btn.textContent = "Watch Another Ad";
+        btn.disabled = false;
+      }}
     }} else {{
       claimed = false;
-      statusEl.textContent = "⚠️ Could not claim: " + (data.error || "try again");
-      btn.disabled = false;
+      if (data.error === "already_claimed" || data.error === "expired" || data.error === "invalid") {{
+        sessionToken = "";
+        statusEl.textContent = "⚠️ Session refreshed. Tap Watch Another Ad to continue.";
+        enableWatchButton("Watch Another Ad");
+      }} else if (data.error === "daily_limit") {{
+        btn.textContent = "Daily Limit Reached";
+        btn.disabled = true;
+        statusEl.textContent = "✅ Daily limit reached (" + usedToday + "/" + dailyLimit + "). Come back tomorrow!";
+      }} else {{
+        statusEl.textContent = "⚠️ Could not claim: " + (data.error || "try again");
+        enableWatchButton();
+      }}
     }}
   }}
 
@@ -4205,9 +4449,13 @@ def _build_ad_webapp_html(token: str, reward_credits: int, provider_setting: str
   }}
 
   async function startAd() {{
+    if (isBusy || isDailyLimitReached()) return;
+    isBusy = true;
     btn.disabled = true;
     fallbackActive = false;
     try {{
+      const ready = await ensureFreshSession();
+      if (!ready) return;
       if (PRIMARY_PROVIDER === "monetag") {{
         try {{
           await runMonetagAd();
@@ -4236,13 +4484,14 @@ def _build_ad_webapp_html(token: str, reward_credits: int, provider_setting: str
         }}
       }} else {{
         statusEl.textContent = "No ad provider configured yet.";
-        btn.disabled = false;
+        enableWatchButton();
       }}
     }} catch (err) {{
       const desc = (err && (err.description || err.message)) || "No ad available or ad closed early.";
       statusEl.textContent = "⚠️ " + desc;
-      btn.disabled = false;
+      enableWatchButton();
     }} finally {{
+      isBusy = false;
       fallbackActive = false;
     }}
   }}
@@ -5542,7 +5791,8 @@ async def _handle_admin_callback(update: Update, context: ContextTypes.DEFAULT_T
             f"Text: <i>{s_txt}</i>\n"
             f"Button: <b>{b_lbl}</b>\n"
             f"URL: <code>{b_url}</code>\n\n"
-            "<i>Shown automatically when users send a link and after downloads finish.</i>",
+            "<i>Shown automatically when users send a link and after downloads finish.</i>\n"
+            "<i>Tip: Set <code>SPONSOR_TEXT</code> (plus optional <code>SPONSOR_BTN_LABEL</code> &amp; <code>SPONSOR_BTN_URL</code>) in Render → Environment so it persists across redeploys.</i>",
             parse_mode=ParseMode.HTML,
             reply_markup=InlineKeyboardMarkup(
                 [
@@ -6169,18 +6419,6 @@ def start_health_server_if_needed() -> None:
                 return
 
             if path == "/ad":
-                token = (qs.get("t") or [""])[0].strip()
-                if not token:
-                    self._send_html(
-                        200,
-                        _build_claim_page_html(
-                            True,
-                            f"{BOT_BRAND_NAME} Rewards",
-                            "Open Free Credits inside the bot to watch a short sponsor video and earn download credits.",
-                            BOT_USERNAME_CACHE,
-                        ),
-                    )
-                    return
                 if not (ADSGRAM_BLOCK_ID or MONETAG_ZONE_ID):
                     self._send_html(
                         200,
@@ -6189,21 +6427,34 @@ def start_health_server_if_needed() -> None:
                         ),
                     )
                     return
+                token = (qs.get("t") or [""])[0].strip()
                 with DB._connect() as conn:
-                    row = conn.execute(
-                        "SELECT reward_credits, claimed, expires_at FROM ad_sessions WHERE token = ? AND kind = 'miniapp'",
-                        (token,),
-                    ).fetchone()
                     provider_setting = DB._get_setting_sync(conn, "ad_primary_provider", "auto")
-                if not row or int(row["claimed"]) == 1 or int(row["expires_at"]) < int(time.time()):
-                    self._send_html(
-                        400,
-                        _build_claim_page_html(
-                            False, "Session Expired", "Please reopen Free Credits in Telegram.", BOT_USERNAME_CACHE
-                        ),
-                    )
-                    return
-                self._send_html(200, _build_ad_webapp_html(token, int(row["reward_credits"]), provider_setting))
+                    default_reward = max(1, int(DB._get_setting_sync(conn, "ad_reward_credits", "1") or "1"))
+                    daily_limit = max(0, int(DB._get_setting_sync(conn, "ad_daily_limit", "5") or "5"))
+                    active_token = ""
+                    reward_credits = default_reward
+                    used_today = 0
+                    if token:
+                        row = conn.execute(
+                            "SELECT user_id, reward_credits, claimed, expires_at FROM ad_sessions WHERE token = ? AND kind = 'miniapp'",
+                            (token,),
+                        ).fetchone()
+                        if row:
+                            used_today = DB._count_ad_rewards_today_sync(conn, int(row["user_id"]))
+                            if int(row["claimed"]) == 0 and int(row["expires_at"]) >= int(time.time()):
+                                active_token = token
+                                reward_credits = int(row["reward_credits"])
+                self._send_html(
+                    200,
+                    _build_ad_webapp_html(
+                        active_token,
+                        reward_credits,
+                        provider_setting,
+                        daily_limit=daily_limit,
+                        used_today=used_today,
+                    ),
+                )
                 return
 
             if path == "/ad/s2s":
@@ -6281,7 +6532,7 @@ def start_health_server_if_needed() -> None:
         def do_POST(self) -> None:
             parsed = urlparse(self.path)
             path = parsed.path.rstrip("/")
-            if path not in {"/ad/complete", "/webhook/oxapay", "/webhook/nowpayments"}:
+            if path not in {"/ad/session", "/ad/complete", "/webhook/oxapay", "/webhook/nowpayments"}:
                 self.send_response(404)
                 self.end_headers()
                 return
@@ -6347,6 +6598,23 @@ def start_health_server_if_needed() -> None:
                 self._send_json(200, {"ok": True})
                 return
 
+            if path == "/ad/session":
+                if not (ADSGRAM_BLOCK_ID or MONETAG_ZONE_ID):
+                    self._send_json(400, {"ok": False, "error": "ads_unavailable"})
+                    return
+                init_data = str(body.get("initData") or "").strip()
+                user_obj = verify_telegram_init_data_user(init_data, BOT_TOKEN)
+                if not user_obj:
+                    self._send_json(403, {"ok": False, "error": "invalid_telegram_auth"})
+                    return
+                res = DB.create_or_get_miniapp_ad_session_sync(
+                    int(user_obj["id"]),
+                    username=user_obj.get("username"),
+                    first_name=user_obj.get("first_name"),
+                )
+                self._send_json(200, res)
+                return
+
             # /ad/complete
             token = str(body.get("token") or "").strip()
             init_data = str(body.get("initData") or "").strip()
@@ -6357,6 +6625,7 @@ def start_health_server_if_needed() -> None:
             ok, reason, uid, reward, bal = DB.claim_ad_session_sync(
                 token, expected_user_id=verified_uid, expected_kind="miniapp"
             )
+            status = DB.get_user_ad_status_sync(verified_uid)
             if ok:
                 threading.Thread(
                     target=_notify_user_credits_sync,
@@ -6366,9 +6635,26 @@ def start_health_server_if_needed() -> None:
                     ),
                     daemon=True,
                 ).start()
-                self._send_json(200, {"ok": True, "reward": reward, "credits": bal})
+                self._send_json(
+                    200,
+                    {
+                        "ok": True,
+                        "reward": reward,
+                        "credits": bal,
+                        "usedToday": status["usedToday"],
+                        "dailyLimit": status["dailyLimit"],
+                    },
+                )
             else:
-                self._send_json(400, {"ok": False, "error": reason})
+                self._send_json(
+                    400,
+                    {
+                        "ok": False,
+                        "error": reason,
+                        "usedToday": status["usedToday"],
+                        "dailyLimit": status["dailyLimit"],
+                    },
+                )
 
         def log_message(self, format: str, *args: Any) -> None:
             return
