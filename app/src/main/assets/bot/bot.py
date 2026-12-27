@@ -5069,6 +5069,19 @@ def start_health_server_if_needed() -> None:
             self.end_headers()
             self.wfile.write(raw)
 
+        def do_HEAD(self) -> None:
+            parsed = urlparse(self.path)
+            path = parsed.path.rstrip("/") or "/"
+            if path in {"/", "/health"}:
+                self.send_response(200)
+                self.send_header("Content-Type", "text/plain")
+                self.send_header("Content-Length", "2")
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                return
+            self.send_response(404)
+            self.end_headers()
+
         def do_GET(self) -> None:
             parsed = urlparse(self.path)
             path = parsed.path.rstrip("/") or "/"
@@ -5077,6 +5090,8 @@ def start_health_server_if_needed() -> None:
             if path in {"/", "/health"}:
                 self.send_response(200)
                 self.send_header("Content-Type", "text/plain")
+                self.send_header("Content-Length", "2")
+                self.send_header("Cache-Control", "no-store")
                 self.end_headers()
                 self.wfile.write(b"OK")
                 return
