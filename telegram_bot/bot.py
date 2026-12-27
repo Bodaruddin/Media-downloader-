@@ -283,8 +283,39 @@ ADMIN_INPUT_STATE: dict[int, str] = {}
 PENDING_BROADCAST: dict[int, dict[str, Any]] = {}
 DEFAULT_REFERRAL_REWARD: int = max(0, int(os.getenv("REFERRAL_REWARD", "2")))
 REQUIRED_CHANNEL_ENV: str = os.getenv("REQUIRED_CHANNEL", "").strip()
+REQUIRED_CHANNEL_LINK_ENV: str = os.getenv("REQUIRED_CHANNEL_LINK", "").strip()
 BOT_BRAND_NAME: str = os.getenv("BOT_BRAND_NAME", "Drop2link").strip() or "Drop2link"
 SUPPORT_USERNAME: str = os.getenv("SUPPORT_USERNAME", "").strip()
+
+
+def _parse_channel_input(raw_text: str) -> tuple[Optional[str], str]:
+    """Parse '@channel', 'https://t.me/channel', or '-1001234567890 [invite_link]'."""
+    parts = raw_text.strip().split()
+    if not parts:
+        return None, ""
+    raw_ch = parts[0].strip()
+    invite = parts[1].strip() if len(parts) > 1 else ""
+
+    if raw_ch.startswith("https://t.me/") or raw_ch.startswith("http://t.me/"):
+        slug = raw_ch.split("t.me/", 1)[1].strip("/").split("?")[0]
+        if slug and not slug.startswith("+") and not slug.startswith("joinchat"):
+            raw_ch = f"@{slug}"
+            invite = invite or f"https://t.me/{slug}"
+        else:
+            return None, ""
+    elif raw_ch.startswith("t.me/"):
+        slug = raw_ch.split("t.me/", 1)[1].strip("/").split("?")[0]
+        if slug and not slug.startswith("+") and not slug.startswith("joinchat"):
+            raw_ch = f"@{slug}"
+            invite = invite or f"https://t.me/{slug}"
+        else:
+            return None, ""
+
+    if raw_ch.startswith("@") and len(raw_ch) >= 4:
+        return raw_ch, (invite or f"https://t.me/{raw_ch.lstrip('@')}")
+    if re.fullmatch(r"-100\d{6,}", raw_ch):
+        return raw_ch, invite
+    return None, ""
 
 
 # ---------------------------------------------------------------------------
@@ -375,17 +406,51 @@ class StatsDB:
                     """
                 )
 
+            env_channel_parsed, env_link_parsed = (
+                _parse_channel_input(REQUIRED_CHANNEL_ENV) if REQUIRED_CHANNEL_ENV else (None, "")
+            )
+            env_channel = env_channel_parsed or REQUIRED_CHANNEL_ENV
+            env_link = REQUIRED_CHANNEL_LINK_ENV or env_link_parsed
+            if env_channel and not env_link and env_channel.startswith("@"):
+                env_link = f"https://t.me/{env_channel.lstrip('@')}"
+
             defaults = {
                 "default_download_limit": str(DAILY_LIMIT),
                 "referral_reward": str(DEFAULT_REFERRAL_REWARD),
-                "required_channel": REQUIRED_CHANNEL_ENV,
-                "required_channel_link": "",
+                "required_channel": env_channel,
+                "required_channel_link": env_link,
             }
             for key, value in defaults.items():
                 conn.execute(
                     "INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)",
                     (key, value),
                 )
+
+            # Re-seed empty channel rows from env vars (important on ephemeral Render Free disks)
+            if env_channel:
+                cur_ch_row = conn.execute(
+                    "SELECT value FROM settings WHERE key = 'required_channel'"
+                ).fetchone()
+                cur_link_row = conn.execute(
+                    "SELECT value FROM settings WHERE key = 'required_channel_link'"
+                ).fetchone()
+                cur_ch = str(cur_ch_row["value"]).strip() if cur_ch_row else ""
+                cur_link = str(cur_link_row["value"]).strip() if cur_link_row else ""
+                if not cur_ch:
+                    conn.execute(
+                        "UPDATE settings SET value = ? WHERE key = 'required_channel'",
+                        (env_channel,),
+                    )
+                    if env_link:
+                        conn.execute(
+                            "UPDATE settings SET value = ? WHERE key = 'required_channel_link'",
+                            (env_link,),
+                        )
+                elif cur_ch == env_channel and not cur_link and env_link:
+                    conn.execute(
+                        "UPDATE settings SET value = ? WHERE key = 'required_channel_link'",
+                        (env_link,),
+                    )
 
     @staticmethod
     def _today() -> str:
@@ -1854,34 +1919,7 @@ async def send_downloaded_media(
 # ---------------------------------------------------------------------------
 # Telegram Handlers (Async) — Membership, Credits, Referrals, Admin & Media
 # ---------------------------------------------------------------------------
-def _parse_channel_input(raw_text: str) -> tuple[Optional[str], str]:
-    """Parse '@channel', 'https://t.me/channel', or '-1001234567890 [invite_link]'."""
-    parts = raw_text.strip().split()
-    if not parts:
-        return None, ""
-    raw_ch = parts[0].strip()
-    invite = parts[1].strip() if len(parts) > 1 else ""
-
-    if raw_ch.startswith("https://t.me/") or raw_ch.startswith("http://t.me/"):
-        slug = raw_ch.split("t.me/", 1)[1].strip("/").split("?")[0]
-        if slug and not slug.startswith("+") and not slug.startswith("joinchat"):
-            raw_ch = f"@{slug}"
-            invite = invite or f"https://t.me/{slug}"
-        else:
-            return None, ""
-    elif raw_ch.startswith("t.me/"):
-        slug = raw_ch.split("t.me/", 1)[1].strip("/").split("?")[0]
-        if slug and not slug.startswith("+") and not slug.startswith("joinchat"):
-            raw_ch = f"@{slug}"
-            invite = invite or f"https://t.me/{slug}"
-        else:
-            return None, ""
-
-    if raw_ch.startswith("@") and len(raw_ch) >= 4:
-        return raw_ch, (invite or f"https://t.me/{raw_ch.lstrip('@')}")
-    if re.fullmatch(r"-100\d{6,}", raw_ch):
-        return raw_ch, invite
-    return None, ""
+# _parse_channel_input is defined above StatsDB so schema initialization can reuse it.
 
 
 async def _get_bot_username(context: ContextTypes.DEFAULT_TYPE) -> str:
@@ -1942,6 +1980,20 @@ async def _check_channel_access(
     except TelegramError as exc:
         logger.warning("Channel membership check failed for channel=%s user=%s: %s", channel, user_id, exc)
         return False, channel, link, "verify_error"
+
+
+async def _check_bot_is_channel_admin(
+    context: ContextTypes.DEFAULT_TYPE, channel: str
+) -> tuple[bool, str]:
+    """Verify whether this bot is an administrator in the configured channel."""
+    try:
+        member = await context.bot.get_chat_member(chat_id=channel, user_id=context.bot.id)
+        status = str(member.status)
+        if status in {"administrator", "creator"}:
+            return True, "✅ Bot is Admin in this channel."
+        return False, f"⚠️ Bot status is '{status}' — promote it to Admin in the channel."
+    except TelegramError as exc:
+        return False, f"⚠️ Cannot check channel ({exc}) — verify channel username/ID and make the bot an Admin."
 
 
 def _build_join_keyboard(join_url: str) -> InlineKeyboardMarkup:
@@ -2521,12 +2573,13 @@ async def _render_admin_home() -> tuple[str, InlineKeyboardMarkup]:
     stats = await DB.get_admin_stats()
     settings = await DB.get_all_settings()
     channel_display = html.escape(settings["required_channel"] or "Not set (OFF)")
+    channel_note = " <i>(Admins bypass)</i>" if settings["required_channel"] else ""
     text = (
         "🛠 <b>Admin Control Panel</b>\n\n"
         f"👥 Users: <b>{stats['total_users']}</b> (Active 7d: <b>{stats['active_users']}</b> • Blocked: <b>{stats['blocked_users']}</b>)\n"
         f"📥 Downloads: <b>{stats['total_downloads']}</b> (Today: <b>{stats['today_downloads']}</b>)\n"
         f"🎁 Referrals: <b>{stats['total_referrals']}</b>\n\n"
-        f"📢 Required Channel: <code>{channel_display}</code>\n"
+        f"📢 Required Channel: <code>{channel_display}</code>{channel_note}\n"
         f"⚙️ Default Limit: <b>{settings['default_download_limit']}</b> credits\n"
         f"💎 Referral Reward: <b>+{settings['referral_reward']}</b> credits"
     )
@@ -2728,11 +2781,41 @@ async def handle_setchannel_cmd(update: Update, context: ContextTypes.DEFAULT_TY
         return
     await DB.set_setting("required_channel", channel)
     await DB.set_setting("required_channel_link", invite)
+    _, admin_status_msg = await _check_bot_is_channel_admin(context, channel)
     await update.message.reply_text(
         f"✅ Required channel set to <code>{html.escape(channel)}</code>.\n"
-        "<i>Make sure this bot is added as an Admin in that channel so membership checks work!</i>",
+        f"{html.escape(admin_status_msg)}\n\n"
+        "<i>Admins automatically bypass the join gate. Use /testjoin to preview what regular users see.</i>\n"
+        "<i>Tip: Also set <code>REQUIRED_CHANNEL</code> in Render → Environment so it persists across redeploys.</i>",
         parse_mode=ParseMode.HTML,
     )
+
+
+async def handle_testjoin_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not await _require_admin_message(update):
+        return
+    assert update.message is not None
+    settings = await DB.get_all_settings()
+    channel = settings["required_channel"]
+    link = settings["required_channel_link"]
+    if not channel:
+        await update.message.reply_text(
+            "⚠️ No required channel is currently set.\n"
+            "Use <code>/setchannel @yourchannel</code> (and set <code>REQUIRED_CHANNEL</code> in Render → Environment).",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+    if not link and channel.startswith("@"):
+        link = f"https://t.me/{channel.lstrip('@')}"
+    _, admin_status_msg = await _check_bot_is_channel_admin(context, channel)
+    await update.message.reply_text(
+        f"🧪 <b>Join Prompt Preview</b>\n"
+        f"Channel: <code>{html.escape(channel)}</code>\n"
+        f"{html.escape(admin_status_msg)}\n"
+        "<i>Below is the exact screen non-admin users see:</i>",
+        parse_mode=ParseMode.HTML,
+    )
+    await _send_join_prompt(update.message, channel, link)
 
 
 async def handle_clearchannel_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -2963,9 +3046,12 @@ async def _handle_admin_text_input(update: Update, context: ContextTypes.DEFAULT
             return
         await DB.set_setting("required_channel", channel)
         await DB.set_setting("required_channel_link", invite)
+        _, admin_status_msg = await _check_bot_is_channel_admin(context, channel)
         await update.message.reply_text(
             f"✅ Required channel set to <code>{html.escape(channel)}</code>.\n"
-            "<i>Remember to make this bot an Admin in the channel!</i>",
+            f"{html.escape(admin_status_msg)}\n\n"
+            "<i>Admins bypass the join gate. Use /testjoin to preview it.</i>\n"
+            "<i>Tip: Also set <code>REQUIRED_CHANNEL</code> in Render → Environment so it persists across redeploys.</i>",
             parse_mode=ParseMode.HTML,
             reply_markup=_admin_menu_keyboard(),
         )
@@ -3074,20 +3160,42 @@ async def _handle_admin_callback(update: Update, context: ContextTypes.DEFAULT_T
 
     if action == "adm:channel":
         settings = await DB.get_all_settings()
-        ch = settings["required_channel"] or "Not set (OFF)"
+        ch = settings["required_channel"]
+        ch_display = ch or "Not set (OFF)"
         rows = [
             [InlineKeyboardButton("✏️ Set / Change Channel", callback_data="adm:set_channel")],
         ]
-        if settings["required_channel"]:
+        status_block = ""
+        if ch:
+            _, admin_status_msg = await _check_bot_is_channel_admin(context, ch)
+            status_block = (
+                f"\nStatus: {html.escape(admin_status_msg)}\n"
+                "<i>Note: Admins bypass this gate. Tap Preview below to see the user view.</i>\n"
+            )
+            rows.append([InlineKeyboardButton("🧪 Preview Join Prompt", callback_data="adm:test_join")])
             rows.append([InlineKeyboardButton("🗑 Disable Channel Gate", callback_data="adm:clear_channel")])
         rows.append([InlineKeyboardButton("⬅ Back", callback_data="adm:menu")])
         await query.edit_message_text(
             f"📢 <b>Channel Join Settings</b>\n\n"
-            f"Current channel: <code>{html.escape(ch)}</code>\n\n"
-            "<i>Note: The bot must be an Admin in the channel to verify member status.</i>",
+            f"Current channel: <code>{html.escape(ch_display)}</code>\n"
+            f"{status_block}\n"
+            "<i>Tip: Set <code>REQUIRED_CHANNEL</code> in Render → Environment so this setting survives redeploys.</i>",
             parse_mode=ParseMode.HTML,
             reply_markup=InlineKeyboardMarkup(rows),
         )
+        return
+
+    if action == "adm:test_join":
+        settings = await DB.get_all_settings()
+        ch = settings["required_channel"]
+        link = settings["required_channel_link"]
+        if not ch:
+            await query.answer("No required channel is set yet.", show_alert=True)
+            return
+        if not link and ch.startswith("@"):
+            link = f"https://t.me/{ch.lstrip('@')}"
+        if query.message:
+            await _send_join_prompt(query.message, ch, link)
         return
 
     if action == "adm:set_channel":
@@ -3566,6 +3674,7 @@ def main() -> None:
     app.add_handler(CommandHandler("admin", handle_admin))
     app.add_handler(CommandHandler("setchannel", handle_setchannel_cmd))
     app.add_handler(CommandHandler("clearchannel", handle_clearchannel_cmd))
+    app.add_handler(CommandHandler("testjoin", handle_testjoin_cmd))
     app.add_handler(CommandHandler("setlimit", handle_setlimit_cmd))
     app.add_handler(CommandHandler("setreward", handle_setreward_cmd))
     app.add_handler(CommandHandler("user", handle_user_cmd))
