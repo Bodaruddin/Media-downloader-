@@ -1277,17 +1277,31 @@ def friendly_error_message(exc: Exception, is_admin: bool = False) -> str:
             "Set TERABOX_COOKIE (your ndus cookie) or TERABOX_API_URL in Render → Environment."
         )
     elif "diskwala" in raw:
-        if is_admin:
-            msg = (
-                "💾 Diskwala blocked direct server access (app-only/Play Integrity protection) "
-                "and couldn't resolve this link.\n\n"
-                "Fix: Set DISKWALA_API_URL (and optional DISKWALA_API_KEY) in Render → Environment "
-                "using a Diskwala resolver API endpoint."
-            )
+        detail = html.escape(str(exc)[:220])
+        if "exceeds" in raw or "exceeding" in raw or "exceeded" in raw or "mb limit" in raw:
+            msg = f"📦 {detail}"
+        elif "was deleted" in raw or "not found" in raw:
+            msg = "🗑️ This Diskwala file was deleted or is no longer available."
+        elif is_admin:
+            if "insufficient" in raw or "credit" in raw:
+                msg = f"💾 Diskwala API has 0 credits left.\n\nDetails: {detail}"
+            elif "invalid url" in raw or "invalid disk" in raw:
+                msg = f"💾 Diskwala link wasn't accepted as a valid file URL.\n\nDetails: {detail}"
+            elif "not configured" in raw:
+                msg = (
+                    "💾 Diskwala blocked direct server access (app-only/Play Integrity protection).\n\n"
+                    "Fix: Set DISKWALA_API_URL (e.g. https://diskwaladevapi.in/api/v1/diskwala/extract) "
+                    "and DISKWALA_API_KEY in Render → Environment."
+                )
+            else:
+                msg = (
+                    f"💾 Diskwala API error: {detail}\n\n"
+                    "Check DISKWALA_API_URL, DISKWALA_API_KEY, and your API credit balance in Render → Environment."
+                )
         else:
             msg = (
-                "💾 Diskwala links require a resolver API configured on the bot server, "
-                "so this link can't be downloaded directly right now."
+                "💾 Diskwala links couldn't be resolved right now. "
+                "Please double-check the link or try again later."
             )
     elif "private" in raw or "this video is private" in raw:
         msg = "🔒 This media is private. Only public posts can be downloaded."
@@ -2072,27 +2086,99 @@ def _extract_diskwala_json_fields(data: Any, fallback_id: str = "") -> Optional[
     return None
 
 
+_DISKWALA_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
+_DISKWALA_CACHE_TTL: float = 300.0  # 5 minutes — avoids charging 2 API credits for inspect + download
+
+
+async def _fetch_diskwala_temp_info(file_id: str) -> tuple[bool, Optional[dict[str, Any]]]:
+    """Free metadata pre-check via Diskwala's public temp_info endpoint.
+
+    Returns (definitely_missing, file_info_dict_or_none). Fails open on network issues
+    so it never blocks a valid download.
+    """
+    import httpx
+
+    if not file_id:
+        return False, None
+    try:
+        async with httpx.AsyncClient(
+            timeout=10,
+            follow_redirects=True,
+            headers=_diskwala_headers("https://www.diskwala.com/"),
+        ) as client:
+            resp = await client.post(
+                "https://udapi.diskwala.com/api/v1/file/temp_info",
+                json={"id": file_id},
+            )
+            if resp.status_code == 404:
+                return True, None
+            if resp.status_code == 200:
+                payload = resp.json()
+                info = payload.get("fileInfo") if isinstance(payload, dict) else None
+                if isinstance(info, dict):
+                    return False, info
+    except Exception as exc:
+        logger.debug("Diskwala temp_info pre-check skipped: %s", exc)
+    return False, None
+
+
 async def resolve_diskwala_media(url: str) -> dict[str, Any]:
-    """Resolve a Diskwala share link via DISKWALA_API_URL or public HTML media metadata."""
+    """Resolve a Diskwala share link via DISKWALA_API_URL with free temp_info pre-check."""
     import httpx
     from urllib.parse import quote
 
     file_id = _extract_diskwala_id(url) or ""
+    cache_key = file_id or url.strip().lower()
+    now = time.monotonic()
+    for k in list(_DISKWALA_CACHE.keys()):
+        if now - _DISKWALA_CACHE[k][0] > _DISKWALA_CACHE_TTL:
+            _DISKWALA_CACHE.pop(k, None)
+    cached = _DISKWALA_CACHE.get(cache_key)
+    if cached and (now - cached[0]) <= _DISKWALA_CACHE_TTL:
+        return dict(cached[1])
 
     if DISKWALA_API_URL:
+        if not file_id:
+            raise RuntimeError("Diskwala invalid URL: send a full file link like https://www.diskwala.com/app/<id>.")
         api_base = DISKWALA_API_URL.strip()
         if not api_base.startswith(("http://", "https://")):
             raise RuntimeError("Diskwala DISKWALA_API_URL must start with http:// or https://.")
-        api_headers = {"Accept": "application/json", "User-Agent": "Drop2linkBot/1.0"}
+
+        # Save paid API credits: skip deleted files and files larger than Telegram's 50 MB cap.
+        is_missing, pre_info = await _fetch_diskwala_temp_info(file_id)
+        if is_missing:
+            raise RuntimeError("Diskwala file not found (it may have been deleted).")
+        pre_size = 0
+        pre_ext = ""
+        if pre_info:
+            try:
+                pre_size = int(pre_info.get("size") or 0)
+            except (ValueError, TypeError):
+                pre_size = 0
+            pre_ext = str(pre_info.get("extension") or "").strip().lstrip(".").lower()
+            if pre_size > MAX_FILE_SIZE_BYTES:
+                raise RuntimeError(
+                    f"Diskwala file is {format_bytes(pre_size)}, exceeding Telegram's {MAX_FILE_SIZE_MB:.0f} MB limit."
+                )
+        api_headers = {
+            "Accept": "application/json",
+            "Content-Type": "application/json",
+            "User-Agent": "Drop2linkBot/1.0",
+        }
         if DISKWALA_API_KEY:
-            api_headers["x-api-key"] = DISKWALA_API_KEY
+            api_headers["X-API-Key"] = DISKWALA_API_KEY
             api_headers["Authorization"] = f"Bearer {DISKWALA_API_KEY}"
+
+        # Endpoints like /api/v1/diskwala/extract (diskwaladevapi.in) are POST-only;
+        # calling POST directly prevents wasted/double-charged requests.
+        prefer_post_only = any(tok in api_base.lower() for tok in ("/extract", "diskwaladevapi.in"))
+        methods = ("POST",) if prefer_post_only else ("GET", "POST")
 
         sep = "&" if "?" in api_base else "?"
         get_url = f"{api_base}{sep}url={quote(url, safe='')}"
         last_err = ""
         async with httpx.AsyncClient(timeout=30, follow_redirects=True, headers=api_headers) as client:
-            for method in ("GET", "POST"):
+            for method in methods:
                 try:
                     if method == "GET":
                         resp = await client.get(get_url)
@@ -2101,10 +2187,27 @@ async def resolve_diskwala_media(url: str) -> dict[str, Any]:
                     if method == "GET" and resp.status_code in (400, 404, 405, 415):
                         last_err = f"GET HTTP {resp.status_code}"
                         continue
-                    resp.raise_for_status()
-                    data = resp.json()
+                    data: Any = None
+                    try:
+                        data = resp.json()
+                    except ValueError:
+                        data = None
+                    if isinstance(data, dict) and str(data.get("status") or "").lower() == "error":
+                        err_msg = str(data.get("error") or data.get("message") or f"HTTP {resp.status_code}")
+                        raise RuntimeError(f"Diskwala API error: {err_msg}")
+                    if resp.status_code >= 400:
+                        err_msg = (
+                            str(data.get("error") or data.get("message") or "")
+                            if isinstance(data, dict)
+                            else ""
+                        )
+                        raise RuntimeError(f"Diskwala API error (HTTP {resp.status_code}): {err_msg or 'request failed'}")
                     parsed = _extract_diskwala_json_fields(data, fallback_id=file_id)
                     if parsed:
+                        if not parsed.get("size") and pre_size:
+                            parsed["size"] = pre_size
+                        if pre_ext and Path(parsed["title"]).suffix == "":
+                            parsed["title"] = f"{parsed['title']}.{pre_ext}"
                         if parsed["mode"] == "hls":
                             if not is_safe_public_url(parsed["dlink"]):
                                 raise RuntimeError("Diskwala API returned an unsafe stream URL.")
@@ -2115,11 +2218,15 @@ async def resolve_diskwala_media(url: str) -> dict[str, Any]:
                             m3u8_resp.raise_for_status()
                             parsed["m3u8_content"] = m3u8_resp.text
                             parsed["referer"] = str(m3u8_resp.url)
+                        _DISKWALA_CACHE[cache_key] = (time.monotonic(), dict(parsed))
                         return parsed
                     err_msg = ""
                     if isinstance(data, dict):
-                        err_msg = str(data.get("message") or data.get("error") or "")
+                        err_msg = str(data.get("error") or data.get("message") or "")
                     last_err = err_msg or "API JSON returned no playable media URL"
+                    break
+                except RuntimeError:
+                    raise
                 except Exception as exc:
                     last_err = str(exc)[:180]
                     continue
