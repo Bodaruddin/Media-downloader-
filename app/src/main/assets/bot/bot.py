@@ -279,13 +279,17 @@ class PendingRequest:
 
 
 PENDING_REQUESTS: dict[str, PendingRequest] = {}
+ADMIN_INPUT_STATE: dict[int, str] = {}
+PENDING_BROADCAST: dict[int, dict[str, Any]] = {}
+DEFAULT_REFERRAL_REWARD: int = max(0, int(os.getenv("REFERRAL_REWARD", "2")))
+REQUIRED_CHANNEL_ENV: str = os.getenv("REQUIRED_CHANNEL", "").strip()
 
 
 # ---------------------------------------------------------------------------
 # Persistence Layer (SQLite via asyncio.to_thread)
 # ---------------------------------------------------------------------------
 class StatsDB:
-    """Lightweight SQLite tracker for users, daily limits, and download stats."""
+    """SQLite persistence for users, credits, referrals, settings, blocking, and stats."""
 
     def __init__(self, path: str) -> None:
         self.path = path
@@ -306,7 +310,14 @@ class StatsDB:
                     username TEXT,
                     first_name TEXT,
                     first_seen TEXT NOT NULL,
-                    last_seen TEXT NOT NULL
+                    last_seen TEXT NOT NULL,
+                    credits INTEGER NOT NULL DEFAULT 5,
+                    is_blocked INTEGER NOT NULL DEFAULT 0,
+                    referred_by INTEGER,
+                    referral_rewarded INTEGER NOT NULL DEFAULT 0,
+                    referral_count INTEGER NOT NULL DEFAULT 0,
+                    earned_credits INTEGER NOT NULL DEFAULT 0,
+                    total_downloads INTEGER NOT NULL DEFAULT 0
                 );
                 CREATE TABLE IF NOT EXISTS daily_usage (
                     user_id INTEGER NOT NULL,
@@ -321,8 +332,58 @@ class StatsDB:
                     quality TEXT NOT NULL,
                     created_at TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS settings (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS referrals (
+                    referred_user_id INTEGER PRIMARY KEY,
+                    referrer_id INTEGER NOT NULL,
+                    reward_credits INTEGER NOT NULL,
+                    created_at TEXT NOT NULL
+                );
                 """
             )
+            # Backward-compatible migrations for existing databases
+            existing_cols = {
+                row["name"] for row in conn.execute("PRAGMA table_info(users)").fetchall()
+            }
+            migrations = [
+                ("credits", f"INTEGER NOT NULL DEFAULT {DAILY_LIMIT}"),
+                ("is_blocked", "INTEGER NOT NULL DEFAULT 0"),
+                ("referred_by", "INTEGER"),
+                ("referral_rewarded", "INTEGER NOT NULL DEFAULT 0"),
+                ("referral_count", "INTEGER NOT NULL DEFAULT 0"),
+                ("earned_credits", "INTEGER NOT NULL DEFAULT 0"),
+                ("total_downloads", "INTEGER NOT NULL DEFAULT 0"),
+            ]
+            migrated_total_dl = False
+            for col_name, col_def in migrations:
+                if col_name not in existing_cols:
+                    conn.execute(f"ALTER TABLE users ADD COLUMN {col_name} {col_def}")
+                    if col_name == "total_downloads":
+                        migrated_total_dl = True
+            if migrated_total_dl:
+                conn.execute(
+                    """
+                    UPDATE users
+                    SET total_downloads = (
+                        SELECT COUNT(*) FROM downloads d WHERE d.user_id = users.user_id
+                    )
+                    """
+                )
+
+            defaults = {
+                "default_download_limit": str(DAILY_LIMIT),
+                "referral_reward": str(DEFAULT_REFERRAL_REWARD),
+                "required_channel": REQUIRED_CHANNEL_ENV,
+                "required_channel_link": "",
+            }
+            for key, value in defaults.items():
+                conn.execute(
+                    "INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)",
+                    (key, value),
+                )
 
     @staticmethod
     def _today() -> str:
@@ -332,25 +393,223 @@ class StatsDB:
     def _now() -> str:
         return datetime.now(timezone.utc).isoformat()
 
-    async def register_user(
-        self, user_id: int, username: Optional[str], first_name: Optional[str]
-    ) -> None:
+    @staticmethod
+    def _get_setting_sync(conn: sqlite3.Connection, key: str, default: str = "") -> str:
+        row = conn.execute("SELECT value FROM settings WHERE key = ?", (key,)).fetchone()
+        return str(row["value"]) if row else default
+
+    async def get_setting(self, key: str, default: str = "") -> str:
+        def _op() -> str:
+            with self._connect() as conn:
+                return self._get_setting_sync(conn, key, default)
+
+        return await asyncio.to_thread(_op)
+
+    async def set_setting(self, key: str, value: str) -> None:
         def _op() -> None:
-            now = self._now()
             with self._connect() as conn:
                 conn.execute(
                     """
-                    INSERT INTO users (user_id, username, first_name, first_seen, last_seen)
-                    VALUES (?, ?, ?, ?, ?)
-                    ON CONFLICT(user_id) DO UPDATE SET
-                        username = excluded.username,
-                        first_name = excluded.first_name,
-                        last_seen = excluded.last_seen
+                    INSERT INTO settings (key, value) VALUES (?, ?)
+                    ON CONFLICT(key) DO UPDATE SET value = excluded.value
                     """,
-                    (user_id, username, first_name, now, now),
+                    (key, str(value)),
                 )
 
         await asyncio.to_thread(_op)
+
+    async def get_all_settings(self) -> dict[str, Any]:
+        def _op() -> dict[str, Any]:
+            with self._connect() as conn:
+                default_limit = int(self._get_setting_sync(conn, "default_download_limit", str(DAILY_LIMIT)) or DAILY_LIMIT)
+                ref_reward = int(self._get_setting_sync(conn, "referral_reward", str(DEFAULT_REFERRAL_REWARD)) or DEFAULT_REFERRAL_REWARD)
+                channel = self._get_setting_sync(conn, "required_channel", "").strip()
+                channel_link = self._get_setting_sync(conn, "required_channel_link", "").strip()
+                return {
+                    "default_download_limit": max(0, default_limit),
+                    "referral_reward": max(0, ref_reward),
+                    "required_channel": channel,
+                    "required_channel_link": channel_link,
+                }
+
+        return await asyncio.to_thread(_op)
+
+    async def register_user(
+        self,
+        user_id: int,
+        username: Optional[str],
+        first_name: Optional[str],
+        referred_by: Optional[int] = None,
+    ) -> dict[str, Any]:
+        """Insert a new user (with default credits & optional referrer) or refresh profile fields."""
+        def _op() -> dict[str, Any]:
+            now = self._now()
+            with self._connect() as conn:
+                existing = conn.execute("SELECT user_id FROM users WHERE user_id = ?", (user_id,)).fetchone()
+                is_new = existing is None
+                if is_new:
+                    default_limit = max(
+                        0,
+                        int(self._get_setting_sync(conn, "default_download_limit", str(DAILY_LIMIT)) or DAILY_LIMIT),
+                    )
+                    valid_ref: Optional[int] = None
+                    if referred_by and referred_by != user_id:
+                        ref_row = conn.execute(
+                            "SELECT user_id FROM users WHERE user_id = ?", (referred_by,)
+                        ).fetchone()
+                        if ref_row:
+                            valid_ref = int(referred_by)
+                    conn.execute(
+                        """
+                        INSERT INTO users (
+                            user_id, username, first_name, first_seen, last_seen,
+                            credits, is_blocked, referred_by, referral_rewarded,
+                            referral_count, earned_credits, total_downloads
+                        )
+                        VALUES (?, ?, ?, ?, ?, ?, 0, ?, 0, 0, 0, 0)
+                        """,
+                        (user_id, username, first_name, now, now, default_limit, valid_ref),
+                    )
+                else:
+                    conn.execute(
+                        """
+                        UPDATE users SET username = ?, first_name = ?, last_seen = ?
+                        WHERE user_id = ?
+                        """,
+                        (username, first_name, now, user_id),
+                    )
+                row = conn.execute("SELECT * FROM users WHERE user_id = ?", (user_id,)).fetchone()
+                result = dict(row)
+                result["is_new"] = is_new
+                return result
+
+        return await asyncio.to_thread(_op)
+
+    async def get_user(self, user_id: int) -> Optional[dict[str, Any]]:
+        def _op() -> Optional[dict[str, Any]]:
+            with self._connect() as conn:
+                row = conn.execute("SELECT * FROM users WHERE user_id = ?", (user_id,)).fetchone()
+                return dict(row) if row else None
+
+        return await asyncio.to_thread(_op)
+
+    async def is_blocked(self, user_id: int) -> bool:
+        if user_id in ADMIN_IDS:
+            return False
+
+        def _op() -> bool:
+            with self._connect() as conn:
+                row = conn.execute("SELECT is_blocked FROM users WHERE user_id = ?", (user_id,)).fetchone()
+                return bool(row and row["is_blocked"])
+
+        return await asyncio.to_thread(_op)
+
+    async def set_blocked(self, user_id: int, blocked: bool) -> bool:
+        def _op() -> bool:
+            with self._connect() as conn:
+                cur = conn.execute(
+                    "UPDATE users SET is_blocked = ? WHERE user_id = ?",
+                    (1 if blocked else 0, user_id),
+                )
+                return cur.rowcount > 0
+
+        return await asyncio.to_thread(_op)
+
+    async def get_credits(self, user_id: int) -> int:
+        def _op() -> int:
+            with self._connect() as conn:
+                row = conn.execute("SELECT credits FROM users WHERE user_id = ?", (user_id,)).fetchone()
+                return int(row["credits"]) if row else 0
+
+        return await asyncio.to_thread(_op)
+
+    async def adjust_credits(self, user_id: int, delta: int) -> Optional[int]:
+        def _op() -> Optional[int]:
+            with self._connect() as conn:
+                row = conn.execute("SELECT credits FROM users WHERE user_id = ?", (user_id,)).fetchone()
+                if not row:
+                    return None
+                new_val = max(0, int(row["credits"]) + delta)
+                if delta > 0:
+                    conn.execute(
+                        "UPDATE users SET credits = ?, earned_credits = earned_credits + ? WHERE user_id = ?",
+                        (new_val, delta, user_id),
+                    )
+                else:
+                    conn.execute("UPDATE users SET credits = ? WHERE user_id = ?", (new_val, user_id))
+                return new_val
+
+        return await asyncio.to_thread(_op)
+
+    async def set_credits(self, user_id: int, amount: int) -> Optional[int]:
+        def _op() -> Optional[int]:
+            safe_amount = max(0, amount)
+            with self._connect() as conn:
+                cur = conn.execute(
+                    "UPDATE users SET credits = ? WHERE user_id = ?",
+                    (safe_amount, user_id),
+                )
+                return safe_amount if cur.rowcount > 0 else None
+
+        return await asyncio.to_thread(_op)
+
+    async def award_pending_referral(self, user_id: int) -> Optional[tuple[int, int]]:
+        """Atomically credit referrer once for a verified referred user. Returns (referrer_id, reward) or None."""
+        def _op() -> Optional[tuple[int, int]]:
+            now = self._now()
+            with self._connect() as conn:
+                row = conn.execute(
+                    "SELECT referred_by, referral_rewarded, is_blocked FROM users WHERE user_id = ?",
+                    (user_id,),
+                ).fetchone()
+                if not row or not row["referred_by"] or row["referral_rewarded"] or row["is_blocked"]:
+                    return None
+                referrer_id = int(row["referred_by"])
+                if referrer_id == user_id:
+                    return None
+                ref_exists = conn.execute(
+                    "SELECT user_id FROM users WHERE user_id = ?", (referrer_id,)
+                ).fetchone()
+                if not ref_exists:
+                    return None
+                already = conn.execute(
+                    "SELECT referred_user_id FROM referrals WHERE referred_user_id = ?",
+                    (user_id,),
+                ).fetchone()
+                if already:
+                    conn.execute("UPDATE users SET referral_rewarded = 1 WHERE user_id = ?", (user_id,))
+                    return None
+
+                reward = max(
+                    0,
+                    int(self._get_setting_sync(conn, "referral_reward", str(DEFAULT_REFERRAL_REWARD)) or DEFAULT_REFERRAL_REWARD),
+                )
+                cur = conn.execute(
+                    "UPDATE users SET referral_rewarded = 1 WHERE user_id = ? AND referral_rewarded = 0",
+                    (user_id,),
+                )
+                if cur.rowcount == 0:
+                    return None
+                conn.execute(
+                    """
+                    INSERT INTO referrals (referred_user_id, referrer_id, reward_credits, created_at)
+                    VALUES (?, ?, ?, ?)
+                    """,
+                    (user_id, referrer_id, reward, now),
+                )
+                conn.execute(
+                    """
+                    UPDATE users
+                    SET credits = credits + ?,
+                        earned_credits = earned_credits + ?,
+                        referral_count = referral_count + 1
+                    WHERE user_id = ?
+                    """,
+                    (reward, reward, referrer_id),
+                )
+                return (referrer_id, reward)
+
+        return await asyncio.to_thread(_op)
 
     async def get_daily_count(self, user_id: int) -> int:
         def _op() -> int:
@@ -364,8 +623,9 @@ class StatsDB:
         return await asyncio.to_thread(_op)
 
     async def record_download(
-        self, user_id: int, platform: str, quality: str
+        self, user_id: int, platform: str, quality: str, deduct_credit: bool = True
     ) -> int:
+        """Record a completed download, deduct 1 credit atomically, and return remaining credits."""
         def _op() -> int:
             today = self._today()
             now = self._now()
@@ -385,24 +645,76 @@ class StatsDB:
                     """,
                     (user_id, platform, quality, now),
                 )
-                row = conn.execute(
-                    "SELECT count FROM daily_usage WHERE user_id = ? AND day_utc = ?",
-                    (user_id, today),
-                ).fetchone()
-                return int(row["count"])
+                if deduct_credit:
+                    conn.execute(
+                        """
+                        UPDATE users
+                        SET credits = CASE WHEN credits > 0 THEN credits - 1 ELSE 0 END,
+                            total_downloads = total_downloads + 1,
+                            last_seen = ?
+                        WHERE user_id = ?
+                        """,
+                        (now, user_id),
+                    )
+                else:
+                    conn.execute(
+                        """
+                        UPDATE users
+                        SET total_downloads = total_downloads + 1,
+                            last_seen = ?
+                        WHERE user_id = ?
+                        """,
+                        (now, user_id),
+                    )
+                row = conn.execute("SELECT credits FROM users WHERE user_id = ?", (user_id,)).fetchone()
+                return int(row["credits"]) if row else 0
+
+        return await asyncio.to_thread(_op)
+
+    async def list_recent_users(self, limit: int = 12) -> list[dict[str, Any]]:
+        def _op() -> list[dict[str, Any]]:
+            with self._connect() as conn:
+                rows = conn.execute(
+                    """
+                    SELECT user_id, username, first_name, credits, total_downloads,
+                           referral_count, is_blocked, last_seen
+                    FROM users
+                    ORDER BY last_seen DESC
+                    LIMIT ?
+                    """,
+                    (limit,),
+                ).fetchall()
+                return [dict(r) for r in rows]
+
+        return await asyncio.to_thread(_op)
+
+    async def get_broadcast_recipients(self) -> list[int]:
+        def _op() -> list[int]:
+            with self._connect() as conn:
+                rows = conn.execute("SELECT user_id FROM users WHERE is_blocked = 0").fetchall()
+                return [int(r["user_id"]) for r in rows]
 
         return await asyncio.to_thread(_op)
 
     async def get_admin_stats(self) -> dict[str, Any]:
         def _op() -> dict[str, Any]:
             today = self._today()
+            from datetime import timedelta
+
+            active_cutoff = (datetime.now(timezone.utc) - timedelta(days=7)).isoformat()
             with self._connect() as conn:
                 total_users = conn.execute("SELECT COUNT(*) FROM users").fetchone()[0]
+                blocked_users = conn.execute("SELECT COUNT(*) FROM users WHERE is_blocked = 1").fetchone()[0]
+                active_users = conn.execute(
+                    "SELECT COUNT(*) FROM users WHERE is_blocked = 0 AND last_seen >= ?",
+                    (active_cutoff,),
+                ).fetchone()[0]
                 total_dl = conn.execute("SELECT COUNT(*) FROM downloads").fetchone()[0]
                 today_dl = conn.execute(
                     "SELECT COALESCE(SUM(count), 0) FROM daily_usage WHERE day_utc = ?",
                     (today,),
                 ).fetchone()[0]
+                total_refs = conn.execute("SELECT COUNT(*) FROM referrals").fetchone()[0]
                 top_platforms = conn.execute(
                     """
                     SELECT platform, COUNT(*) AS cnt
@@ -414,8 +726,11 @@ class StatsDB:
                 ).fetchall()
                 return {
                     "total_users": int(total_users),
+                    "active_users": int(active_users),
+                    "blocked_users": int(blocked_users),
                     "total_downloads": int(total_dl),
                     "today_downloads": int(today_dl),
+                    "total_referrals": int(total_refs),
                     "top_platforms": [(r["platform"], r["cnt"]) for r in top_platforms],
                 }
 
@@ -1411,7 +1726,7 @@ async def send_downloaded_media(
     caption = (
         f"<b>{html.escape(title[:180])}</b>\n"
         f"Platform: {html.escape(platform)} • Quality: {QUALITY_OPTIONS.get(quality, 'Carousel')}\n"
-        f"Remaining today: <b>{remaining_quota}/{DAILY_LIMIT}</b>"
+        f"Credits left: <b>{remaining_quota}</b>"
     )
 
     valid_files: list[Path] = []
@@ -1518,54 +1833,402 @@ async def send_downloaded_media(
 
 
 # ---------------------------------------------------------------------------
-# Telegram Handlers (Async)
+# Telegram Handlers (Async) — Membership, Credits, Referrals, Admin & Media
 # ---------------------------------------------------------------------------
+def _parse_channel_input(raw_text: str) -> tuple[Optional[str], str]:
+    """Parse '@channel', 'https://t.me/channel', or '-1001234567890 [invite_link]'."""
+    parts = raw_text.strip().split()
+    if not parts:
+        return None, ""
+    raw_ch = parts[0].strip()
+    invite = parts[1].strip() if len(parts) > 1 else ""
+
+    if raw_ch.startswith("https://t.me/") or raw_ch.startswith("http://t.me/"):
+        slug = raw_ch.split("t.me/", 1)[1].strip("/").split("?")[0]
+        if slug and not slug.startswith("+") and not slug.startswith("joinchat"):
+            raw_ch = f"@{slug}"
+            invite = invite or f"https://t.me/{slug}"
+        else:
+            return None, ""
+    elif raw_ch.startswith("t.me/"):
+        slug = raw_ch.split("t.me/", 1)[1].strip("/").split("?")[0]
+        if slug and not slug.startswith("+") and not slug.startswith("joinchat"):
+            raw_ch = f"@{slug}"
+            invite = invite or f"https://t.me/{slug}"
+        else:
+            return None, ""
+
+    if raw_ch.startswith("@") and len(raw_ch) >= 4:
+        return raw_ch, (invite or f"https://t.me/{raw_ch.lstrip('@')}")
+    if re.fullmatch(r"-100\d{6,}", raw_ch):
+        return raw_ch, invite
+    return None, ""
+
+
+async def _get_bot_username(context: ContextTypes.DEFAULT_TYPE) -> str:
+    username = context.bot.username
+    if not username:
+        me = await context.bot.get_me()
+        username = me.username or ""
+    return username
+
+
+async def _build_referral_link(context: ContextTypes.DEFAULT_TYPE, user_id: int) -> str:
+    username = await _get_bot_username(context)
+    return f"https://t.me/{username}?start=ref_{user_id}" if username else ""
+
+
+async def _notify_referrer(
+    context: ContextTypes.DEFAULT_TYPE, referrer_id: int, reward: int, new_user_name: str
+) -> None:
+    if reward <= 0:
+        return
+    try:
+        safe_name = html.escape(new_user_name or "A friend")
+        await context.bot.send_message(
+            chat_id=referrer_id,
+            text=(
+                f"🎉 <b>Successful Referral!</b>\n\n"
+                f"<b>{safe_name}</b> joined using your referral link.\n"
+                f"You earned <b>+{reward} download credit(s)</b>!\n\n"
+                "Tap /dashboard to check your updated balance."
+            ),
+            parse_mode=ParseMode.HTML,
+        )
+    except TelegramError:
+        pass
+
+
+async def _check_channel_access(
+    context: ContextTypes.DEFAULT_TYPE, user_id: int
+) -> tuple[bool, str, str, Optional[str]]:
+    """Return (allowed, channel, join_url, error_note)."""
+    settings = await DB.get_all_settings()
+    channel = settings["required_channel"]
+    link = settings["required_channel_link"]
+    if not channel:
+        return True, "", "", None
+    if not link and channel.startswith("@"):
+        link = f"https://t.me/{channel.lstrip('@')}"
+    if user_id in ADMIN_IDS:
+        return True, channel, link, None
+
+    try:
+        member = await context.bot.get_chat_member(chat_id=channel, user_id=user_id)
+        status = str(member.status)
+        is_member = status in {"member", "administrator", "creator"} or (
+            status == "restricted" and bool(getattr(member, "is_member", False))
+        )
+        return is_member, channel, link, None
+    except TelegramError as exc:
+        logger.warning("Channel membership check failed for channel=%s user=%s: %s", channel, user_id, exc)
+        return False, channel, link, "verify_error"
+
+
+def _build_join_keyboard(join_url: str) -> InlineKeyboardMarkup:
+    rows: list[list[InlineKeyboardButton]] = []
+    if join_url and (join_url.startswith("https://") or join_url.startswith("http://")):
+        rows.append([InlineKeyboardButton("📢 Join Channel", url=join_url)])
+    rows.append([InlineKeyboardButton("✅ I Joined — Verify", callback_data="verify_join")])
+    return InlineKeyboardMarkup(rows)
+
+
+async def _send_join_prompt(
+    message_or_query: Any, channel: str, join_url: str, error_note: Optional[str] = None, edit: bool = False
+) -> None:
+    if error_note == "verify_error":
+        text = (
+            f"📢 <b>Channel verification required</b>\n\n"
+            f"Please join <b>{html.escape(channel)}</b> first, then tap <b>Verify</b>.\n"
+            f"<i>If you already joined, ask the bot admin to ensure the bot is an admin in the channel.</i>"
+        )
+    else:
+        text = (
+            f"📢 <b>Join Required to Continue</b>\n\n"
+            f"To use this bot, please join <b>{html.escape(channel)}</b> first.\n"
+            f"After joining, tap <b>✅ I Joined — Verify</b> below!"
+        )
+    kb = _build_join_keyboard(join_url)
+    if edit:
+        await message_or_query.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=kb)
+    else:
+        await message_or_query.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=kb)
+
+
+async def _ensure_user_allowed(
+    update: Update, context: ContextTypes.DEFAULT_TYPE, *, edit_target: Any = None
+) -> bool:
+    """Block check + mandatory channel check + pending referral reward trigger."""
+    user = update.effective_user
+    if not user:
+        return False
+    if await DB.is_blocked(user.id):
+        msg = "⛔ <b>Access Denied</b>\n\nYour account has been blocked from using this bot."
+        if edit_target:
+            await edit_target.edit_message_text(msg, parse_mode=ParseMode.HTML)
+        elif update.message:
+            await update.message.reply_text(msg, parse_mode=ParseMode.HTML)
+        return False
+
+    allowed, channel, join_url, err_note = await _check_channel_access(context, user.id)
+    if not allowed:
+        target = edit_target if edit_target else update.message
+        if target:
+            await _send_join_prompt(target, channel, join_url, err_note, edit=bool(edit_target))
+        return False
+
+    reward_info = await DB.award_pending_referral(user.id)
+    if reward_info:
+        await _notify_referrer(context, reward_info[0], reward_info[1], user.first_name or "A friend")
+    return True
+
+
+def _build_dashboard_keyboard(ref_link: str, is_admin: bool = False) -> InlineKeyboardMarkup:
+    from urllib.parse import quote
+
+    rows: list[list[InlineKeyboardButton]] = []
+    if ref_link:
+        share_text = quote("Download YouTube, Instagram, TeraBox & more videos fast with this bot!")
+        share_url = f"https://t.me/share/url?url={quote(ref_link, safe='')}&text={share_text}"
+        rows.append([InlineKeyboardButton("🚀 Share Referral Link", url=share_url)])
+    rows.append(
+        [
+            InlineKeyboardButton("🎁 Refer & Earn", callback_data="dash:referral"),
+            InlineKeyboardButton("🔄 Refresh", callback_data="dash:home"),
+        ]
+    )
+    if is_admin:
+        rows.append([InlineKeyboardButton("🛠 Admin Panel", callback_data="adm:menu")])
+    return InlineKeyboardMarkup(rows)
+
+
+async def _render_dashboard(
+    context: ContextTypes.DEFAULT_TYPE, user_id: int
+) -> tuple[str, InlineKeyboardMarkup]:
+    row = await DB.get_user(user_id)
+    settings = await DB.get_all_settings()
+    ref_link = await _build_referral_link(context, user_id)
+    credits = int(row["credits"]) if row else 0
+    total_dl = int(row["total_downloads"]) if row else 0
+    ref_count = int(row["referral_count"]) if row else 0
+    earned = int(row["earned_credits"]) if row else 0
+    credit_label = "Unlimited (Admin)" if user_id in ADMIN_IDS else f"<b>{credits}</b>"
+
+    text = (
+        "📊 <b>Your Dashboard</b>\n\n"
+        f"🎟 Remaining downloads: {credit_label}\n"
+        f"📥 Total downloads: <b>{total_dl}</b>\n"
+        f"👥 Successful referrals: <b>{ref_count}</b>\n"
+        f"💰 Earned credits: <b>{earned}</b>\n"
+        f"🎁 Reward per referral: <b>+{settings['referral_reward']} credit(s)</b>\n\n"
+        f"🔗 <b>Your Referral Link:</b>\n"
+        f"<code>{html.escape(ref_link or 'Unavailable')}</code>\n\n"
+        "<i>Share your link — once a new friend starts the bot (and joins the channel if required), credits are added automatically!</i>"
+    )
+    return text, _build_dashboard_keyboard(ref_link, is_admin=user_id in ADMIN_IDS)
+
+
+async def _render_referral_view(
+    context: ContextTypes.DEFAULT_TYPE, user_id: int
+) -> tuple[str, InlineKeyboardMarkup]:
+    row = await DB.get_user(user_id)
+    settings = await DB.get_all_settings()
+    ref_link = await _build_referral_link(context, user_id)
+    ref_count = int(row["referral_count"]) if row else 0
+    earned = int(row["earned_credits"]) if row else 0
+    reward = settings["referral_reward"]
+
+    from urllib.parse import quote
+
+    share_text = quote("Download YouTube, Instagram, TeraBox & more videos easily!")
+    share_url = f"https://t.me/share/url?url={quote(ref_link, safe='')}&text={share_text}" if ref_link else ""
+    text = (
+        "🎁 <b>Refer &amp; Earn Free Download Credits!</b>\n\n"
+        f"Invite friends with your unique link and earn <b>+{reward} download credit(s)</b> for every new user who joins!\n\n"
+        f"👥 Successful referrals: <b>{ref_count}</b>\n"
+        f"💰 Credits earned: <b>{earned}</b>\n\n"
+        f"🔗 <b>Your Link:</b>\n<code>{html.escape(ref_link or 'Unavailable')}</code>"
+    )
+    rows: list[list[InlineKeyboardButton]] = []
+    if share_url:
+        rows.append([InlineKeyboardButton("🚀 Share Link on Telegram", url=share_url)])
+    rows.append([InlineKeyboardButton("📊 Back to Dashboard", callback_data="dash:home")])
+    return text, InlineKeyboardMarkup(rows)
+
+
+def _admin_menu_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton("📊 Statistics", callback_data="adm:stats"),
+                InlineKeyboardButton("📢 Channel", callback_data="adm:channel"),
+            ],
+            [
+                InlineKeyboardButton("⚙️ Default Limit", callback_data="adm:limit"),
+                InlineKeyboardButton("🎁 Ref Reward", callback_data="adm:reward"),
+            ],
+            [
+                InlineKeyboardButton("👥 Users List", callback_data="adm:users"),
+                InlineKeyboardButton("💳 Manage Credits", callback_data="adm:credits"),
+            ],
+            [
+                InlineKeyboardButton("🚫 Block / Unblock", callback_data="adm:block"),
+                InlineKeyboardButton("📣 Broadcast", callback_data="adm:broadcast"),
+            ],
+            [InlineKeyboardButton("✖ Close", callback_data="adm:close")],
+        ]
+    )
+
+
+def _admin_cancel_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([[InlineKeyboardButton("⬅ Back / Cancel", callback_data="adm:menu")]])
+
+
+async def _render_admin_home() -> tuple[str, InlineKeyboardMarkup]:
+    stats = await DB.get_admin_stats()
+    settings = await DB.get_all_settings()
+    channel_display = html.escape(settings["required_channel"] or "Not set (OFF)")
+    text = (
+        "🛠 <b>Admin Control Panel</b>\n\n"
+        f"👥 Users: <b>{stats['total_users']}</b> (Active 7d: <b>{stats['active_users']}</b> • Blocked: <b>{stats['blocked_users']}</b>)\n"
+        f"📥 Downloads: <b>{stats['total_downloads']}</b> (Today: <b>{stats['today_downloads']}</b>)\n"
+        f"🎁 Referrals: <b>{stats['total_referrals']}</b>\n\n"
+        f"📢 Required Channel: <code>{channel_display}</code>\n"
+        f"⚙️ Default Limit: <b>{settings['default_download_limit']}</b> credits\n"
+        f"💎 Referral Reward: <b>+{settings['referral_reward']}</b> credits"
+    )
+    return text, _admin_menu_keyboard()
+
+
+async def _render_admin_stats() -> tuple[str, InlineKeyboardMarkup]:
+    stats = await DB.get_admin_stats()
+    settings = await DB.get_all_settings()
+    top_lines = (
+        "\n".join(f"  • {html.escape(plat)}: <b>{cnt}</b>" for plat, cnt in stats["top_platforms"])
+        or "  • No downloads yet"
+    )
+    text = (
+        "📊 <b>Bot Statistics</b>\n\n"
+        f"👥 Total users: <b>{stats['total_users']}</b>\n"
+        f"🟢 Active users (7d): <b>{stats['active_users']}</b>\n"
+        f"🚫 Blocked users: <b>{stats['blocked_users']}</b>\n"
+        f"📥 Total downloads: <b>{stats['total_downloads']}</b>\n"
+        f"📆 Downloads today (UTC): <b>{stats['today_downloads']}</b>\n"
+        f"🎁 Successful referrals: <b>{stats['total_referrals']}</b>\n\n"
+        f"<b>Current Settings:</b>\n"
+        f"  • Channel: <code>{html.escape(settings['required_channel'] or 'OFF')}</code>\n"
+        f"  • Default limit: <b>{settings['default_download_limit']}</b>\n"
+        f"  • Referral reward: <b>+{settings['referral_reward']}</b>\n\n"
+        f"<b>Top Platforms:</b>\n{top_lines}"
+    )
+    return text, InlineKeyboardMarkup(
+        [
+            [InlineKeyboardButton("🔄 Refresh", callback_data="adm:stats")],
+            [InlineKeyboardButton("⬅ Back to Admin", callback_data="adm:menu")],
+        ]
+    )
+
+
+async def _render_user_info(target_id: int) -> str:
+    row = await DB.get_user(target_id)
+    if not row:
+        return f"❓ User <code>{target_id}</code> not found in database."
+    status = "🚫 Blocked" if row["is_blocked"] else "✅ Active"
+    handle = f"@{html.escape(row['username'])}" if row.get("username") else "—"
+    name = html.escape(row.get("first_name") or "User")
+    return (
+        f"👤 <b>User Details</b>\n\n"
+        f"ID: <code>{row['user_id']}</code>\n"
+        f"Name: <b>{name}</b> ({handle})\n"
+        f"Status: <b>{status}</b>\n"
+        f"🎟 Credits: <b>{row['credits']}</b>\n"
+        f"📥 Total downloads: <b>{row['total_downloads']}</b>\n"
+        f"👥 Referrals: <b>{row['referral_count']}</b> (Earned: <b>{row['earned_credits']}</b>)\n"
+        f"Referred by: <code>{row['referred_by'] or 'None'}</code>\n"
+        f"Last seen: <code>{str(row['last_seen'])[:19]}</code>\n\n"
+        f"Quick commands:\n"
+        f"<code>/addcredits {row['user_id']} 5</code>\n"
+        f"<code>/setcredits {row['user_id']} 10</code>\n"
+        f"<code>/{'unblock' if row['is_blocked'] else 'block'} {row['user_id']}</code>"
+    )
+
+
 async def handle_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not update.message:
         return
     user = update.effective_user
-    if user:
-        await DB.register_user(user.id, user.username, user.first_name)
+    if not user:
+        return
 
-    used = await DB.get_daily_count(user.id) if user else 0
-    remaining = max(0, DAILY_LIMIT - used)
+    referrer_id: Optional[int] = None
+    if context.args:
+        arg = context.args[0].strip()
+        if arg.startswith("ref_") and arg[4:].isdigit():
+            referrer_id = int(arg[4:])
+
+    user_row = await DB.register_user(user.id, user.username, user.first_name, referred_by=referrer_id)
+    if await DB.is_blocked(user.id):
+        await update.message.reply_text(
+            "⛔ <b>Access Denied</b>\n\nYour account has been blocked from using this bot.",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
+    if not await _ensure_user_allowed(update, context):
+        return
+
+    credits = int(user_row["credits"])
+    settings = await DB.get_all_settings()
+    ref_link = await _build_referral_link(context, user.id)
+    credit_display = "Unlimited (Admin)" if user.id in ADMIN_IDS else f"<b>{credits}</b>"
 
     text = (
         "👋 <b>Welcome to Media Downloader Bot!</b>\n\n"
         "Send me any public link and I'll fetch it for you in your chosen quality.\n\n"
         "<b>Supported Platforms:</b>\n"
-        "• YouTube, Shorts & Music\n"
-        "• Instagram Reels, Videos & Photo Carousels\n"
-        "• TikTok, X (Twitter), Facebook, Reddit & 1,000+ more\n\n"
-        "<b>How to use:</b>\n"
-        "1. Paste a link into this chat\n"
-        "2. Pick a quality (Best / 1080p / 720p / 480p / 360p / MP3)\n"
-        "3. Wait for progress to hit 100% and receive your file\n\n"
-        f"📊 Daily quota: <b>{remaining}/{DAILY_LIMIT}</b> downloads left today\n"
+        "• YouTube, Shorts &amp; Music\n"
+        "• Instagram Reels, Videos &amp; Photo Carousels\n"
+        "• TeraBox, TikTok, X (Twitter), Facebook, Reddit &amp; 1,000+ more\n\n"
+        f"🎟 Your download credits: {credit_display}\n"
+        f"🎁 Invite a friend → <b>+{settings['referral_reward']} free credits</b>\n"
         f"📦 Max file size: <b>{MAX_FILE_SIZE_MB:.0f} MB</b> (Telegram Bot API limit)\n\n"
-        "Commands: /quota • /help • /admin"
+        "Commands: /dashboard • /referral • /quota • /help • /admin"
     )
-    await update.message.reply_text(text, parse_mode=ParseMode.HTML)
+    await update.message.reply_text(
+        text,
+        parse_mode=ParseMode.HTML,
+        reply_markup=_build_dashboard_keyboard(ref_link, is_admin=user.id in ADMIN_IDS),
+    )
 
 
 async def handle_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await handle_start(update, context)
 
 
-async def handle_quota(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+async def handle_dashboard(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     user = update.effective_user
     if not user or not update.message:
         return
     await DB.register_user(user.id, user.username, user.first_name)
-    used = await DB.get_daily_count(user.id)
-    remaining = max(0, DAILY_LIMIT - used)
-    await update.message.reply_text(
-        f"📊 <b>Daily Download Quota</b>\n"
-        f"Used today: <b>{used}/{DAILY_LIMIT}</b>\n"
-        f"Remaining: <b>{remaining}</b>\n"
-        f"<i>Resets automatically at 00:00 UTC.</i>",
-        parse_mode=ParseMode.HTML,
-    )
+    if not await _ensure_user_allowed(update, context):
+        return
+    text, kb = await _render_dashboard(context, user.id)
+    await update.message.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=kb)
+
+
+async def handle_referral(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    user = update.effective_user
+    if not user or not update.message:
+        return
+    await DB.register_user(user.id, user.username, user.first_name)
+    if not await _ensure_user_allowed(update, context):
+        return
+    text, kb = await _render_referral_view(context, user.id)
+    await update.message.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=kb)
+
+
+async def handle_quota(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    await handle_dashboard(update, context)
 
 
 async def handle_myid(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1579,10 +2242,19 @@ async def handle_myid(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     )
 
 
-async def handle_admin(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+async def handle_cancel_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    user = update.effective_user
+    if not user or not update.message:
+        return
+    ADMIN_INPUT_STATE.pop(user.id, None)
+    PENDING_BROADCAST.pop(user.id, None)
+    await update.message.reply_text("✖ Action cancelled.")
+
+
+async def _require_admin_message(update: Update) -> bool:
     user = update.effective_user
     if not update.message:
-        return
+        return False
     if not user or user.id not in ADMIN_IDS:
         uid_note = (
             f"\n\nYour Telegram User ID: <code>{user.id}</code>\n"
@@ -1594,21 +2266,564 @@ async def handle_admin(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
             f"⛔ This command is restricted to bot admins.{uid_note}",
             parse_mode=ParseMode.HTML,
         )
+        return False
+    return True
+
+
+async def handle_admin(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not await _require_admin_message(update):
         return
-    stats = await DB.get_admin_stats()
-    top_lines = (
-        "\n".join(f"  • {html.escape(plat)}: <b>{cnt}</b>" for plat, cnt in stats["top_platforms"])
-        or "  • No downloads yet"
+    user = update.effective_user
+    assert user is not None and update.message is not None
+    ADMIN_INPUT_STATE.pop(user.id, None)
+    text, kb = await _render_admin_home()
+    await update.message.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=kb)
+
+
+async def handle_setchannel_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not await _require_admin_message(update):
+        return
+    assert update.message is not None
+    if not context.args:
+        await update.message.reply_text(
+            "Usage:\n<code>/setchannel @yourchannel</code>\n"
+            "or for private channels:\n<code>/setchannel -1001234567890 https://t.me/+invite</code>\n"
+            "Use /clearchannel to disable.",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+    channel, invite = _parse_channel_input(" ".join(context.args))
+    if not channel:
+        await update.message.reply_text("⚠️ Invalid channel. Use `@username` or `-100...` with optional invite link.")
+        return
+    await DB.set_setting("required_channel", channel)
+    await DB.set_setting("required_channel_link", invite)
+    await update.message.reply_text(
+        f"✅ Required channel set to <code>{html.escape(channel)}</code>.\n"
+        "<i>Make sure this bot is added as an Admin in that channel so membership checks work!</i>",
+        parse_mode=ParseMode.HTML,
     )
-    text = (
-        "🛠 <b>Bot Admin Dashboard</b>\n\n"
-        f"👥 Total users: <b>{stats['total_users']}</b>\n"
-        f"📥 Total downloads: <b>{stats['total_downloads']}</b>\n"
-        f"📆 Downloads today (UTC): <b>{stats['today_downloads']}</b>\n"
-        f"⚙️ Daily limit/user: <b>{DAILY_LIMIT}</b>\n\n"
-        f"<b>Top Platforms:</b>\n{top_lines}"
+
+
+async def handle_clearchannel_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not await _require_admin_message(update):
+        return
+    assert update.message is not None
+    await DB.set_setting("required_channel", "")
+    await DB.set_setting("required_channel_link", "")
+    await update.message.reply_text("✅ Mandatory channel join disabled.")
+
+
+async def handle_setlimit_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not await _require_admin_message(update):
+        return
+    assert update.message is not None
+    if not context.args or not context.args[0].isdigit():
+        await update.message.reply_text("Usage: <code>/setlimit 5</code>", parse_mode=ParseMode.HTML)
+        return
+    limit = max(0, int(context.args[0]))
+    await DB.set_setting("default_download_limit", str(limit))
+    await update.message.reply_text(f"✅ Default starting download limit set to <b>{limit}</b>.", parse_mode=ParseMode.HTML)
+
+
+async def handle_setreward_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not await _require_admin_message(update):
+        return
+    assert update.message is not None
+    if not context.args or not context.args[0].isdigit():
+        await update.message.reply_text("Usage: <code>/setreward 2</code>", parse_mode=ParseMode.HTML)
+        return
+    reward = max(0, int(context.args[0]))
+    await DB.set_setting("referral_reward", str(reward))
+    await update.message.reply_text(f"✅ Referral reward set to <b>+{reward}</b> credit(s).", parse_mode=ParseMode.HTML)
+
+
+async def handle_user_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not await _require_admin_message(update):
+        return
+    assert update.message is not None
+    if not context.args or not context.args[0].isdigit():
+        await update.message.reply_text("Usage: <code>/user 123456789</code>", parse_mode=ParseMode.HTML)
+        return
+    await update.message.reply_text(await _render_user_info(int(context.args[0])), parse_mode=ParseMode.HTML)
+
+
+async def handle_addcredits_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not await _require_admin_message(update):
+        return
+    assert update.message is not None
+    if len(context.args) != 2 or not context.args[0].isdigit():
+        await update.message.reply_text("Usage: <code>/addcredits 123456789 5</code>", parse_mode=ParseMode.HTML)
+        return
+    try:
+        delta = int(context.args[1])
+    except ValueError:
+        await update.message.reply_text("⚠️ Amount must be an integer (e.g. 5 or -2).")
+        return
+    target_id = int(context.args[0])
+    new_bal = await DB.adjust_credits(target_id, delta)
+    if new_bal is None:
+        await update.message.reply_text(f"❓ User <code>{target_id}</code> not found.", parse_mode=ParseMode.HTML)
+        return
+    await update.message.reply_text(
+        f"✅ Updated credits for <code>{target_id}</code> ({delta:+d}) → New balance: <b>{new_bal}</b>",
+        parse_mode=ParseMode.HTML,
     )
-    await update.message.reply_text(text, parse_mode=ParseMode.HTML)
+    if delta > 0:
+        try:
+            await context.bot.send_message(
+                chat_id=target_id,
+                text=f"🎉 Admin added <b>+{delta} download credit(s)</b> to your account! Balance: <b>{new_bal}</b>.",
+                parse_mode=ParseMode.HTML,
+            )
+        except TelegramError:
+            pass
+
+
+async def handle_setcredits_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not await _require_admin_message(update):
+        return
+    assert update.message is not None
+    if len(context.args) != 2 or not context.args[0].isdigit() or not context.args[1].isdigit():
+        await update.message.reply_text("Usage: <code>/setcredits 123456789 10</code>", parse_mode=ParseMode.HTML)
+        return
+    target_id = int(context.args[0])
+    amount = int(context.args[1])
+    new_bal = await DB.set_credits(target_id, amount)
+    if new_bal is None:
+        await update.message.reply_text(f"❓ User <code>{target_id}</code> not found.", parse_mode=ParseMode.HTML)
+        return
+    await update.message.reply_text(
+        f"✅ Credits for <code>{target_id}</code> set to <b>{new_bal}</b>.",
+        parse_mode=ParseMode.HTML,
+    )
+
+
+async def handle_block_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not await _require_admin_message(update):
+        return
+    assert update.message is not None
+    if not context.args or not context.args[0].isdigit():
+        await update.message.reply_text("Usage: <code>/block 123456789</code>", parse_mode=ParseMode.HTML)
+        return
+    target_id = int(context.args[0])
+    if target_id in ADMIN_IDS:
+        await update.message.reply_text("⚠️ Cannot block an admin user.")
+        return
+    ok = await DB.set_blocked(target_id, True)
+    msg = (
+        f"🚫 User <code>{target_id}</code> has been <b>blocked</b>."
+        if ok
+        else f"❓ User <code>{target_id}</code> not found."
+    )
+    await update.message.reply_text(msg, parse_mode=ParseMode.HTML)
+
+
+async def handle_unblock_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not await _require_admin_message(update):
+        return
+    assert update.message is not None
+    if not context.args or not context.args[0].isdigit():
+        await update.message.reply_text("Usage: <code>/unblock 123456789</code>", parse_mode=ParseMode.HTML)
+        return
+    target_id = int(context.args[0])
+    ok = await DB.set_blocked(target_id, False)
+    msg = (
+        f"✅ User <code>{target_id}</code> has been <b>unblocked</b>."
+        if ok
+        else f"❓ User <code>{target_id}</code> not found."
+    )
+    await update.message.reply_text(msg, parse_mode=ParseMode.HTML)
+
+
+async def _prepare_broadcast_preview(update: Update, user_id: int) -> None:
+    assert update.message is not None
+    recipients = await DB.get_broadcast_recipients()
+    PENDING_BROADCAST[user_id] = {
+        "from_chat_id": update.message.chat_id,
+        "message_id": update.message.message_id,
+        "text": update.message.text_html if update.message.text else None,
+        "is_media": bool(update.message.photo or update.message.video or update.message.document or update.message.animation),
+        "count": len(recipients),
+    }
+    kb = InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton(f"🚀 Send to {len(recipients)} user(s)", callback_data="adm:bc_send"),
+                InlineKeyboardButton("✖ Cancel", callback_data="adm:menu"),
+            ]
+        ]
+    )
+    await update.message.reply_text(
+        f"📣 <b>Confirm Broadcast</b>\n\nReady to send this message to <b>{len(recipients)}</b> active user(s)?",
+        parse_mode=ParseMode.HTML,
+        reply_markup=kb,
+    )
+
+
+async def handle_broadcast_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not await _require_admin_message(update):
+        return
+    user = update.effective_user
+    assert user is not None and update.message is not None
+    raw = update.message.text or ""
+    body = raw.partition(" ")[2].strip()
+    if not body:
+        ADMIN_INPUT_STATE[user.id] = "broadcast"
+        await update.message.reply_text(
+            "📣 <b>Broadcast Mode</b>\n\nSend the announcement message (text, photo, or video) now, or tap Cancel.",
+            parse_mode=ParseMode.HTML,
+            reply_markup=_admin_cancel_keyboard(),
+        )
+        return
+    recipients = await DB.get_broadcast_recipients()
+    PENDING_BROADCAST[user.id] = {
+        "from_chat_id": update.message.chat_id,
+        "message_id": update.message.message_id,
+        "text": html.escape(body),
+        "is_media": False,
+        "count": len(recipients),
+    }
+    kb = InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton(f"🚀 Send to {len(recipients)} user(s)", callback_data="adm:bc_send"),
+                InlineKeyboardButton("✖ Cancel", callback_data="adm:menu"),
+            ]
+        ]
+    )
+    await update.message.reply_text(
+        f"📣 <b>Confirm Broadcast</b>\n\nPreview:\n{html.escape(body[:600])}\n\n"
+        f"Send to <b>{len(recipients)}</b> active user(s)?",
+        parse_mode=ParseMode.HTML,
+        reply_markup=kb,
+    )
+
+
+async def handle_admin_media_input(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    user = update.effective_user
+    if not user or user.id not in ADMIN_IDS or not update.message:
+        return
+    if ADMIN_INPUT_STATE.get(user.id) != "broadcast":
+        return
+    ADMIN_INPUT_STATE.pop(user.id, None)
+    await _prepare_broadcast_preview(update, user.id)
+
+
+async def _handle_admin_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE, state: str) -> None:
+    user = update.effective_user
+    assert user is not None and update.message is not None and update.message.text is not None
+    raw = update.message.text.strip()
+
+    if state == "broadcast":
+        ADMIN_INPUT_STATE.pop(user.id, None)
+        await _prepare_broadcast_preview(update, user.id)
+        return
+
+    ADMIN_INPUT_STATE.pop(user.id, None)
+
+    if state == "set_channel":
+        channel, invite = _parse_channel_input(raw)
+        if not channel:
+            await update.message.reply_text(
+                "⚠️ Invalid channel. Send <code>@username</code> or <code>-1001234567890 https://t.me/+invite</code>.",
+                parse_mode=ParseMode.HTML,
+                reply_markup=_admin_cancel_keyboard(),
+            )
+            return
+        await DB.set_setting("required_channel", channel)
+        await DB.set_setting("required_channel_link", invite)
+        await update.message.reply_text(
+            f"✅ Required channel set to <code>{html.escape(channel)}</code>.\n"
+            "<i>Remember to make this bot an Admin in the channel!</i>",
+            parse_mode=ParseMode.HTML,
+            reply_markup=_admin_menu_keyboard(),
+        )
+    elif state == "set_limit":
+        if not raw.isdigit():
+            await update.message.reply_text("⚠️ Send a valid non-negative number (e.g. <code>5</code>).", parse_mode=ParseMode.HTML, reply_markup=_admin_menu_keyboard())
+            return
+        val = max(0, int(raw))
+        await DB.set_setting("default_download_limit", str(val))
+        await update.message.reply_text(
+            f"✅ Default download limit updated to <b>{val}</b> credits.",
+            parse_mode=ParseMode.HTML,
+            reply_markup=_admin_menu_keyboard(),
+        )
+    elif state == "set_reward":
+        if not raw.isdigit():
+            await update.message.reply_text("⚠️ Send a valid non-negative number (e.g. <code>2</code>).", parse_mode=ParseMode.HTML, reply_markup=_admin_menu_keyboard())
+            return
+        val = max(0, int(raw))
+        await DB.set_setting("referral_reward", str(val))
+        await update.message.reply_text(
+            f"✅ Referral reward updated to <b>+{val}</b> credit(s).",
+            parse_mode=ParseMode.HTML,
+            reply_markup=_admin_menu_keyboard(),
+        )
+    elif state == "credits":
+        parts = raw.split()
+        if len(parts) != 2 or not parts[0].isdigit():
+            await update.message.reply_text(
+                "⚠️ Send: <code>USER_ID AMOUNT</code> (e.g. <code>123456789 5</code> or <code>123456789 -2</code>).",
+                parse_mode=ParseMode.HTML,
+                reply_markup=_admin_menu_keyboard(),
+            )
+            return
+        try:
+            delta = int(parts[1])
+        except ValueError:
+            await update.message.reply_text("⚠️ Amount must be an integer.", reply_markup=_admin_menu_keyboard())
+            return
+        tid = int(parts[0])
+        bal = await DB.adjust_credits(tid, delta)
+        if bal is None:
+            await update.message.reply_text(f"❓ User <code>{tid}</code> not found.", parse_mode=ParseMode.HTML, reply_markup=_admin_menu_keyboard())
+            return
+        await update.message.reply_text(
+            f"✅ Credits for <code>{tid}</code> updated ({delta:+d}) → Balance: <b>{bal}</b>",
+            parse_mode=ParseMode.HTML,
+            reply_markup=_admin_menu_keyboard(),
+        )
+        if delta > 0:
+            try:
+                await context.bot.send_message(
+                    chat_id=tid,
+                    text=f"🎉 You received <b>+{delta} download credit(s)</b>! Balance: <b>{bal}</b>.",
+                    parse_mode=ParseMode.HTML,
+                )
+            except TelegramError:
+                pass
+    elif state == "block_toggle":
+        if not raw.isdigit():
+            await update.message.reply_text("⚠️ Send a valid numeric Telegram User ID.", reply_markup=_admin_menu_keyboard())
+            return
+        tid = int(raw)
+        if tid in ADMIN_IDS:
+            await update.message.reply_text("⚠️ Cannot block an admin user.", reply_markup=_admin_menu_keyboard())
+            return
+        row = await DB.get_user(tid)
+        if not row:
+            await update.message.reply_text(f"❓ User <code>{tid}</code> not found.", parse_mode=ParseMode.HTML, reply_markup=_admin_menu_keyboard())
+            return
+        new_state = not bool(row["is_blocked"])
+        await DB.set_blocked(tid, new_state)
+        label = "🚫 <b>blocked</b>" if new_state else "✅ <b>unblocked</b>"
+        await update.message.reply_text(
+            f"User <code>{tid}</code> is now {label}.",
+            parse_mode=ParseMode.HTML,
+            reply_markup=_admin_menu_keyboard(),
+        )
+
+
+async def _handle_admin_callback(update: Update, context: ContextTypes.DEFAULT_TYPE, action: str) -> None:
+    query = update.callback_query
+    assert query is not None
+    user = query.from_user
+    if user.id not in ADMIN_IDS:
+        await query.answer("Admin only.", show_alert=True)
+        return
+
+    if action == "adm:close":
+        ADMIN_INPUT_STATE.pop(user.id, None)
+        PENDING_BROADCAST.pop(user.id, None)
+        await query.delete_message()
+        return
+
+    if action == "adm:menu":
+        ADMIN_INPUT_STATE.pop(user.id, None)
+        PENDING_BROADCAST.pop(user.id, None)
+        text, kb = await _render_admin_home()
+        await query.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=kb)
+        return
+
+    if action == "adm:stats":
+        text, kb = await _render_admin_stats()
+        await query.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=kb)
+        return
+
+    if action == "adm:channel":
+        settings = await DB.get_all_settings()
+        ch = settings["required_channel"] or "Not set (OFF)"
+        rows = [
+            [InlineKeyboardButton("✏️ Set / Change Channel", callback_data="adm:set_channel")],
+        ]
+        if settings["required_channel"]:
+            rows.append([InlineKeyboardButton("🗑 Disable Channel Gate", callback_data="adm:clear_channel")])
+        rows.append([InlineKeyboardButton("⬅ Back", callback_data="adm:menu")])
+        await query.edit_message_text(
+            f"📢 <b>Channel Join Settings</b>\n\n"
+            f"Current channel: <code>{html.escape(ch)}</code>\n\n"
+            "<i>Note: The bot must be an Admin in the channel to verify member status.</i>",
+            parse_mode=ParseMode.HTML,
+            reply_markup=InlineKeyboardMarkup(rows),
+        )
+        return
+
+    if action == "adm:set_channel":
+        ADMIN_INPUT_STATE[user.id] = "set_channel"
+        await query.edit_message_text(
+            "📢 <b>Set Required Channel</b>\n\n"
+            "Send <code>@channelusername</code>\n"
+            "or for a private channel:\n<code>-1001234567890 https://t.me/+invite</code>",
+            parse_mode=ParseMode.HTML,
+            reply_markup=_admin_cancel_keyboard(),
+        )
+        return
+
+    if action == "adm:clear_channel":
+        await DB.set_setting("required_channel", "")
+        await DB.set_setting("required_channel_link", "")
+        text, kb = await _render_admin_home()
+        await query.edit_message_text(
+            "✅ Required channel disabled.\n\n" + text,
+            parse_mode=ParseMode.HTML,
+            reply_markup=kb,
+        )
+        return
+
+    if action == "adm:limit":
+        ADMIN_INPUT_STATE[user.id] = "set_limit"
+        cur = await DB.get_setting("default_download_limit", str(DAILY_LIMIT))
+        await query.edit_message_text(
+            f"⚙️ <b>Set Default Download Limit</b>\n\n"
+            f"Current default for new users: <b>{html.escape(cur)}</b> credits\n\n"
+            "Send a new number (e.g. <code>5</code> or <code>10</code>).",
+            parse_mode=ParseMode.HTML,
+            reply_markup=_admin_cancel_keyboard(),
+        )
+        return
+
+    if action == "adm:reward":
+        ADMIN_INPUT_STATE[user.id] = "set_reward"
+        cur = await DB.get_setting("referral_reward", str(DEFAULT_REFERRAL_REWARD))
+        await query.edit_message_text(
+            f"🎁 <b>Set Referral Reward</b>\n\n"
+            f"Current reward: <b>+{html.escape(cur)}</b> credit(s)\n\n"
+            "Send a new number (e.g. <code>2</code> or <code>5</code>).",
+            parse_mode=ParseMode.HTML,
+            reply_markup=_admin_cancel_keyboard(),
+        )
+        return
+
+    if action == "adm:users":
+        users = await DB.list_recent_users(12)
+        if not users:
+            body = "No users registered yet."
+        else:
+            lines = []
+            for u in users:
+                st = "🚫" if u["is_blocked"] else "🟢"
+                uname = f"@{u['username']}" if u["username"] else (u["first_name"] or "User")
+                lines.append(
+                    f"{st} <code>{u['user_id']}</code> {html.escape(str(uname)[:18])} • "
+                    f"🎟{u['credits']} • 📥{u['total_downloads']} • 👥{u['referral_count']}"
+                )
+            body = "\n".join(lines)
+        await query.edit_message_text(
+            f"👥 <b>Recent Users</b>\n\n{body}\n\n"
+            "<i>Use <code>/user ID</code>, <code>/addcredits ID N</code>, <code>/block ID</code>, or <code>/unblock ID</code>.</i>",
+            parse_mode=ParseMode.HTML,
+            reply_markup=InlineKeyboardMarkup(
+                [
+                    [InlineKeyboardButton("💳 Manage Credits", callback_data="adm:credits")],
+                    [InlineKeyboardButton("🚫 Block / Unblock", callback_data="adm:block")],
+                    [InlineKeyboardButton("⬅ Back", callback_data="adm:menu")],
+                ]
+            ),
+        )
+        return
+
+    if action == "adm:credits":
+        ADMIN_INPUT_STATE[user.id] = "credits"
+        await query.edit_message_text(
+            "💳 <b>Add / Deduct User Credits</b>\n\n"
+            "Send: <code>USER_ID AMOUNT</code>\n"
+            "Example: <code>123456789 5</code> (add 5)\n"
+            "Example: <code>123456789 -2</code> (deduct 2)",
+            parse_mode=ParseMode.HTML,
+            reply_markup=_admin_cancel_keyboard(),
+        )
+        return
+
+    if action == "adm:block":
+        ADMIN_INPUT_STATE[user.id] = "block_toggle"
+        await query.edit_message_text(
+            "🚫 <b>Block / Unblock User</b>\n\n"
+            "Send the user's numeric Telegram ID to toggle their blocked status.",
+            parse_mode=ParseMode.HTML,
+            reply_markup=_admin_cancel_keyboard(),
+        )
+        return
+
+    if action == "adm:broadcast":
+        ADMIN_INPUT_STATE[user.id] = "broadcast"
+        await query.edit_message_text(
+            "📣 <b>Broadcast Announcement</b>\n\n"
+            "Send the text, photo, or video you want to deliver to all active (unblocked) users.",
+            parse_mode=ParseMode.HTML,
+            reply_markup=_admin_cancel_keyboard(),
+        )
+        return
+
+    if action == "adm:bc_send":
+        payload = PENDING_BROADCAST.pop(user.id, None)
+        if not payload:
+            await query.edit_message_text("⌛ Broadcast expired. Start again from /admin.")
+            return
+        recipients = await DB.get_broadcast_recipients()
+        await query.edit_message_text(
+            f"📤 <b>Broadcasting to {len(recipients)} user(s)...</b>",
+            parse_mode=ParseMode.HTML,
+        )
+        sent = 0
+        failed = 0
+        for uid in recipients:
+            try:
+                if payload.get("is_media"):
+                    await context.bot.copy_message(
+                        chat_id=uid,
+                        from_chat_id=payload["from_chat_id"],
+                        message_id=payload["message_id"],
+                    )
+                else:
+                    await context.bot.send_message(
+                        chat_id=uid,
+                        text=payload["text"] or "",
+                        parse_mode=ParseMode.HTML,
+                        disable_web_page_preview=True,
+                    )
+                sent += 1
+            except RetryAfter as exc:
+                await asyncio.sleep(float(exc.retry_after) + 0.5)
+                try:
+                    if payload.get("is_media"):
+                        await context.bot.copy_message(
+                            chat_id=uid,
+                            from_chat_id=payload["from_chat_id"],
+                            message_id=payload["message_id"],
+                        )
+                    else:
+                        await context.bot.send_message(
+                            chat_id=uid,
+                            text=payload["text"] or "",
+                            parse_mode=ParseMode.HTML,
+                            disable_web_page_preview=True,
+                        )
+                    sent += 1
+                except TelegramError:
+                    failed += 1
+            except TelegramError:
+                failed += 1
+            await asyncio.sleep(0.05)
+
+        await query.edit_message_text(
+            f"✅ <b>Broadcast Complete!</b>\n\n"
+            f"Sent: <b>{sent}</b>\n"
+            f"Failed / Unavailable: <b>{failed}</b>",
+            parse_mode=ParseMode.HTML,
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("⬅ Back to Admin", callback_data="adm:menu")]]),
+        )
 
 
 async def handle_link(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1617,28 +2832,38 @@ async def handle_link(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     if not message or not message.text or not user:
         return
 
+    # Intercept active admin panel text inputs cleanly without disturbing normal users
+    if user.id in ADMIN_IDS and user.id in ADMIN_INPUT_STATE:
+        await _handle_admin_text_input(update, context, ADMIN_INPUT_STATE[user.id])
+        return
+
+    await DB.register_user(user.id, user.username, user.first_name)
+    if not await _ensure_user_allowed(update, context):
+        return
+
     match = URL_PATTERN.search(message.text)
     if not match:
         await message.reply_text(
-            "🔗 Send a valid <b>http/https</b> link from YouTube, Instagram, TikTok, X, Facebook, or Reddit.",
+            "🔗 Send a valid <b>http/https</b> link from YouTube, Instagram, TeraBox, TikTok, X, Facebook, or Reddit.",
             parse_mode=ParseMode.HTML,
         )
         return
 
     url = match.group(0).rstrip(".,);")
-    await DB.register_user(user.id, user.username, user.first_name)
 
     if not is_safe_public_url(url):
         await message.reply_text("⚠️ That URL points to an unsupported or private address.")
         return
 
-    used = await DB.get_daily_count(user.id)
-    if user.id not in ADMIN_IDS and used >= DAILY_LIMIT:
-        await message.reply_text(
-            f"⏳ You've reached your daily limit of <b>{DAILY_LIMIT}</b> free downloads.\n"
-            f"Your quota resets at 00:00 UTC.",
-            parse_mode=ParseMode.HTML,
+    credits = await DB.get_credits(user.id)
+    if user.id not in ADMIN_IDS and credits <= 0:
+        ref_link = await _build_referral_link(context, user.id)
+        text, kb = (
+            "🎟 <b>No Download Credits Left</b>\n\n"
+            "Invite friends with your referral link to earn free download credits!",
+            _build_dashboard_keyboard(ref_link, is_admin=False),
         )
+        await message.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=kb)
         return
 
     status = await message.reply_text("🔎 <i>Fetching media details...</i>", parse_mode=ParseMode.HTML)
@@ -1689,9 +2914,52 @@ async def handle_quality_callback(update: Update, context: ContextTypes.DEFAULT_
     query = update.callback_query
     if not query or not query.data:
         return
-    await query.answer()
+    data = query.data
+    user = query.from_user
 
-    parts = query.data.split(":")
+    if data == "verify_join":
+        await query.answer()
+        await DB.register_user(user.id, user.username, user.first_name)
+        if await DB.is_blocked(user.id):
+            await query.edit_message_text("⛔ Your account has been blocked from using this bot.")
+            return
+        allowed, channel, join_url, err_note = await _check_channel_access(context, user.id)
+        if not allowed:
+            await _send_join_prompt(query, channel, join_url, err_note, edit=True)
+            return
+        reward_info = await DB.award_pending_referral(user.id)
+        if reward_info:
+            await _notify_referrer(context, reward_info[0], reward_info[1], user.first_name or "A friend")
+        text, kb = await _render_dashboard(context, user.id)
+        await query.edit_message_text(
+            "✅ <b>Verified! Welcome aboard.</b>\nSend any link anytime to download!\n\n" + text,
+            parse_mode=ParseMode.HTML,
+            reply_markup=kb,
+        )
+        return
+
+    if data.startswith("dash:"):
+        await query.answer()
+        await DB.register_user(user.id, user.username, user.first_name)
+        if not await _ensure_user_allowed(update, context, edit_target=query):
+            return
+        if data == "dash:referral":
+            text, kb = await _render_referral_view(context, user.id)
+        else:
+            text, kb = await _render_dashboard(context, user.id)
+        try:
+            await query.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=kb)
+        except BadRequest:
+            pass
+        return
+
+    if data.startswith("adm:"):
+        await query.answer()
+        await _handle_admin_callback(update, context, data)
+        return
+
+    await query.answer()
+    parts = data.split(":")
     action = parts[0]
     if len(parts) < 2:
         return
@@ -1702,7 +2970,6 @@ async def handle_quality_callback(update: Update, context: ContextTypes.DEFAULT_
         await query.edit_message_text("⌛ This request expired. Please send the link again.")
         return
 
-    user = query.from_user
     if user.id != req.user_id:
         await query.answer("This menu belongs to another user.", show_alert=True)
         return
@@ -1716,16 +2983,22 @@ async def handle_quality_callback(update: Update, context: ContextTypes.DEFAULT_
         return
     quality = parts[2]
 
+    if not await _ensure_user_allowed(update, context, edit_target=query):
+        return
+
     if user.id in ACTIVE_USERS:
         await query.answer("Please wait for your current download to finish.", show_alert=True)
         return
 
-    used = await DB.get_daily_count(user.id)
-    if user.id not in ADMIN_IDS and used >= DAILY_LIMIT:
+    credits = await DB.get_credits(user.id)
+    if user.id not in ADMIN_IDS and credits <= 0:
         PENDING_REQUESTS.pop(token, None)
+        ref_link = await _build_referral_link(context, user.id)
         await query.edit_message_text(
-            f"⏳ Daily limit reached (<b>{DAILY_LIMIT}/{DAILY_LIMIT}</b>). Try again after 00:00 UTC.",
+            "🎟 <b>No Download Credits Left</b>\n\n"
+            "Invite friends with your referral link to earn free download credits!",
             parse_mode=ParseMode.HTML,
+            reply_markup=_build_dashboard_keyboard(ref_link, is_admin=False),
         )
         return
 
@@ -1743,7 +3016,8 @@ async def handle_quality_callback(update: Update, context: ContextTypes.DEFAULT_
             files = await download_media(req.url, quality, temp_path, query.message, loop)
 
             await query.edit_message_text("📤 <b>Uploading to Telegram...</b>", parse_mode=ParseMode.HTML)
-            remaining_after = max(0, DAILY_LIMIT - (used + 1))
+            is_admin_user = user.id in ADMIN_IDS
+            remaining_after = credits if is_admin_user else max(0, credits - 1)
             ok, note = await send_downloaded_media(
                 update_chat_id=query.message.chat_id,
                 context=context,
@@ -1757,8 +3031,11 @@ async def handle_quality_callback(update: Update, context: ContextTypes.DEFAULT_
                 await query.edit_message_text(note or "❌ Unable to upload media.", parse_mode=ParseMode.HTML)
                 return
 
-            await DB.record_download(user.id, req.platform, quality)
-            done_text = "✅ <b>Sent!</b>" + (f"\n<i>{html.escape(note)}</i>" if note else "")
+            new_credits = await DB.record_download(
+                user.id, req.platform, quality, deduct_credit=not is_admin_user
+            )
+            credit_note = "Unlimited (Admin)" if is_admin_user else f"{new_credits} credits left"
+            done_text = f"✅ <b>Sent!</b> • <i>{credit_note}</i>" + (f"\n<i>{html.escape(note)}</i>" if note else "")
             await query.edit_message_text(done_text, parse_mode=ParseMode.HTML)
     except Exception as exc:
         logger.exception("Download/upload failed for user=%s url=%s", user.id, req.url)
@@ -1821,10 +3098,29 @@ def main() -> None:
 
     app.add_handler(CommandHandler("start", handle_start))
     app.add_handler(CommandHandler("help", handle_help))
+    app.add_handler(CommandHandler("dashboard", handle_dashboard))
+    app.add_handler(CommandHandler("referral", handle_referral))
     app.add_handler(CommandHandler("quota", handle_quota))
     app.add_handler(CommandHandler("myid", handle_myid))
+    app.add_handler(CommandHandler("cancel", handle_cancel_cmd))
     app.add_handler(CommandHandler("admin", handle_admin))
+    app.add_handler(CommandHandler("setchannel", handle_setchannel_cmd))
+    app.add_handler(CommandHandler("clearchannel", handle_clearchannel_cmd))
+    app.add_handler(CommandHandler("setlimit", handle_setlimit_cmd))
+    app.add_handler(CommandHandler("setreward", handle_setreward_cmd))
+    app.add_handler(CommandHandler("user", handle_user_cmd))
+    app.add_handler(CommandHandler("addcredits", handle_addcredits_cmd))
+    app.add_handler(CommandHandler("setcredits", handle_setcredits_cmd))
+    app.add_handler(CommandHandler("block", handle_block_cmd))
+    app.add_handler(CommandHandler("unblock", handle_unblock_cmd))
+    app.add_handler(CommandHandler("broadcast", handle_broadcast_cmd))
     app.add_handler(CallbackQueryHandler(handle_quality_callback))
+    app.add_handler(
+        MessageHandler(
+            (filters.PHOTO | filters.VIDEO | filters.DOCUMENT | filters.ANIMATION) & ~filters.COMMAND,
+            handle_admin_media_input,
+        )
+    )
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_link))
     app.add_error_handler(handle_error)
 
