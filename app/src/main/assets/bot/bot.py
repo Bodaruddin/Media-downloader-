@@ -3117,7 +3117,7 @@ def main() -> None:
     app.add_handler(CallbackQueryHandler(handle_quality_callback))
     app.add_handler(
         MessageHandler(
-            (filters.PHOTO | filters.VIDEO | filters.DOCUMENT | filters.ANIMATION) & ~filters.COMMAND,
+            (filters.PHOTO | filters.VIDEO | filters.Document.ALL | filters.ANIMATION) & ~filters.COMMAND,
             handle_admin_media_input,
         )
     )
