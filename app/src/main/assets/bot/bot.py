@@ -321,6 +321,7 @@ ADSGRAM_BLOCK_ID: str = os.getenv("ADSGRAM_BLOCK_ID", "").strip()
 ADSGRAM_SECRET: str = os.getenv("ADSGRAM_SECRET", "").strip()
 ADSGRAM_DEBUG: bool = os.getenv("ADSGRAM_DEBUG", "false").lower() == "true"
 MONETAG_ZONE_ID: str = os.getenv("MONETAG_ZONE_ID", "").strip()
+MONETAG_SDK_URL: str = os.getenv("MONETAG_SDK_URL", "https://libtl.com/sdk.js").strip() or "https://libtl.com/sdk.js"
 AD_PROVIDER: str = os.getenv("AD_PROVIDER", "auto").strip().lower()
 SHORTENER_API_URL: str = os.getenv("SHORTENER_API_URL", "").strip()
 SHORTENER_API_KEY: str = os.getenv("SHORTENER_API_KEY", "").strip()
@@ -568,16 +569,21 @@ class StatsDB:
     async def get_all_settings(self) -> dict[str, Any]:
         def _op() -> dict[str, Any]:
             with self._connect() as conn:
-                default_limit = int(self._get_setting_sync(conn, "default_download_limit", str(DAILY_LIMIT)) or DAILY_LIMIT)
-                ref_reward = int(self._get_setting_sync(conn, "referral_reward", str(DEFAULT_REFERRAL_REWARD)) or DEFAULT_REFERRAL_REWARD)
-                channel = self._get_setting_sync(conn, "required_channel", "").strip()
-                channel_link = self._get_setting_sync(conn, "required_channel_link", "").strip()
-                return {
-                    "default_download_limit": max(0, default_limit),
-                    "referral_reward": max(0, ref_reward),
-                    "required_channel": channel,
-                    "required_channel_link": channel_link,
-                }
+                rows = conn.execute("SELECT key, value FROM settings").fetchall()
+                data: dict[str, Any] = {str(r["key"]): str(r["value"]) for r in rows}
+                try:
+                    default_limit = int(data.get("default_download_limit") or DAILY_LIMIT)
+                except (ValueError, TypeError):
+                    default_limit = DAILY_LIMIT
+                try:
+                    ref_reward = int(data.get("referral_reward") or DEFAULT_REFERRAL_REWARD)
+                except (ValueError, TypeError):
+                    ref_reward = DEFAULT_REFERRAL_REWARD
+                data["default_download_limit"] = max(0, default_limit)
+                data["referral_reward"] = max(0, ref_reward)
+                data["required_channel"] = str(data.get("required_channel") or "").strip()
+                data["required_channel_link"] = str(data.get("required_channel_link") or "").strip()
+                return data
 
         return await asyncio.to_thread(_op)
 
@@ -4022,8 +4028,9 @@ def _build_ad_webapp_html(token: str, reward_credits: int, provider_setting: str
     safe_primary_js = json.dumps(primary)
     safe_fallback_js = "true" if allow_fallback else "false"
     adsgram_script = '<script src="https://sad.adsgram.ai/js/sad.min.js"></script>' if load_adsgram else ""
+    monetag_sdk = MONETAG_SDK_URL if MONETAG_SDK_URL.startswith(("http://", "https://")) else "https://libtl.com/sdk.js"
     monetag_script = (
-        f'<script src="https://libtl.com/sdk.js" data-zone="{html.escape(MONETAG_ZONE_ID)}" data-sdk="show_{html.escape(MONETAG_ZONE_ID)}"></script>'
+        f'<script src="{html.escape(monetag_sdk)}" data-zone="{html.escape(MONETAG_ZONE_ID)}" data-sdk="show_{html.escape(MONETAG_ZONE_ID)}"></script>'
         if load_monetag
         else ""
     )
@@ -4166,8 +4173,13 @@ def _build_ad_webapp_html(token: str, reward_credits: int, provider_setting: str
       }}
       await claimReward();
     }} catch (err) {{
-      const msg = (err && (err.description || err.message)) || String(err || "No ad available");
-      throw {{ description: msg.startsWith("Monetag:") ? msg : ("Monetag: " + msg) }};
+      const rawMsg = (err && (err.description || err.message)) || String(err || "No ad available");
+      const low = String(rawMsg).toLowerCase();
+      let detail = rawMsg;
+      if (low.includes("network")) {{
+        detail = rawMsg + " (zone " + MONETAG_ID + "). Turn off Private DNS/ad blocker, switch Wi-Fi/mobile data, or check zone status in Monetag.";
+      }}
+      throw {{ description: detail.startsWith("Monetag:") ? detail : ("Monetag: " + detail) }};
     }}
   }}
 
@@ -5252,6 +5264,7 @@ async def _handle_admin_callback(update: Update, context: ContextTypes.DEFAULT_T
         return
 
     if action == "adm:channel":
+        ADMIN_INPUT_STATE.pop(user.id, None)
         settings = await DB.get_all_settings()
         ch = settings["required_channel"]
         ch_display = ch or "Not set (OFF)"
@@ -5338,6 +5351,7 @@ async def _handle_admin_callback(update: Update, context: ContextTypes.DEFAULT_T
         return
 
     if action == "adm:users" or action.startswith("adm:users:"):
+        ADMIN_INPUT_STATE.pop(user.id, None)
         page_str = action.split(":")[2] if action.startswith("adm:users:") else "0"
         page = int(page_str) if page_str.isdigit() else 0
         text, kb = await _render_admin_users_page(page)
@@ -5516,6 +5530,7 @@ async def _handle_admin_callback(update: Update, context: ContextTypes.DEFAULT_T
         return
 
     if action == "adm:sponsor":
+        ADMIN_INPUT_STATE.pop(user.id, None)
         settings = await DB.get_all_settings()
         on = settings.get("sponsor_enabled", "0") == "1"
         s_txt = html.escape(settings.get("sponsor_text", "").strip() or "Not set")
@@ -5578,6 +5593,7 @@ async def _handle_admin_callback(update: Update, context: ContextTypes.DEFAULT_T
         return
 
     if action == "adm:ads":
+        ADMIN_INPUT_STATE.pop(user.id, None)
         settings = await DB.get_all_settings()
         reward = settings.get("ad_reward_credits", "1")
         dlimit = settings.get("ad_daily_limit", "5")
