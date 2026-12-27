@@ -3420,8 +3420,8 @@ def _build_ad_webapp_html(token: str, reward_credits: int) -> str:
     safe_monetag_id_js = json.dumps(MONETAG_ZONE_ID)
     adsgram_script = '<script src="https://sad.adsgram.ai/js/sad.min.js"></script>' if ADSGRAM_BLOCK_ID else ""
     monetag_script = (
-        f'<script src="//libtl.com/sdk.js" data-zone="{html.escape(MONETAG_ZONE_ID)}" data-sdk="show_{html.escape(MONETAG_ZONE_ID)}"></script>'
-        if (not ADSGRAM_BLOCK_ID and MONETAG_ZONE_ID)
+        f'<script src="https://libtl.com/sdk.js" data-zone="{html.escape(MONETAG_ZONE_ID)}" data-sdk="show_{html.escape(MONETAG_ZONE_ID)}"></script>'
+        if MONETAG_ZONE_ID
         else ""
     )
     return f"""<!DOCTYPE html>
@@ -3545,33 +3545,50 @@ def _build_ad_webapp_html(token: str, reward_credits: int) -> str:
     ]);
   }}
 
+  async function runMonetagAd() {{
+    if (!MONETAG_ID || typeof window["show_" + MONETAG_ID] !== "function") {{
+      throw {{ description: "Monetag SDK not ready yet. Please retry in a moment." }};
+    }}
+    statusEl.textContent = "Loading sponsor ad...";
+    const mRes = await withTimeout(window["show_" + MONETAG_ID](), 25000);
+    if (mRes && mRes.reward_event_type && mRes.reward_event_type !== "valued") {{
+      throw {{ description: "Please finish watching the ad to claim credits." }};
+    }}
+    await claimReward();
+  }}
+
   async function startAd() {{
     btn.disabled = true;
     statusEl.textContent = "Loading ad...";
     try {{
       if (ADSGRAM_ID) {{
-        if (!window.Adsgram) {{
-          statusEl.textContent = "⚠️ AdsGram SDK failed to load. Check internet / ad blocker.";
-          btn.disabled = false;
+        try {{
+          if (!window.Adsgram) {{
+            throw {{ description: "AdsGram SDK failed to load." }};
+          }}
+          if (!adController) {{
+            adController = window.Adsgram.init({{
+              blockId: String(ADSGRAM_ID),
+              debug: ADSGRAM_DEBUG,
+              debugBannerType: "RewardedVideo"
+            }});
+          }}
+          const res = await withTimeout(adController.show(), 20000);
+          if (res && res.done === false) {{
+            throw {{ description: res.description || "Ad was not completed." }};
+          }}
+          await claimReward();
           return;
+        }} catch (agErr) {{
+          // Automatically fall back to Monetag if configured and AdsGram is unavailable/pending
+          if (MONETAG_ID && typeof window["show_" + MONETAG_ID] === "function") {{
+            await runMonetagAd();
+            return;
+          }}
+          throw agErr;
         }}
-        if (!adController) {{
-          adController = window.Adsgram.init({{
-            blockId: String(ADSGRAM_ID),
-            debug: ADSGRAM_DEBUG,
-            debugBannerType: "RewardedVideo"
-          }});
-        }}
-        const res = await withTimeout(adController.show(), 20000);
-        if (res && res.done === false) {{
-          statusEl.textContent = "⚠️ " + (res.description || "Ad was not completed.");
-          btn.disabled = false;
-          return;
-        }}
-        await claimReward();
-      }} else if (MONETAG_ID && typeof window["show_" + MONETAG_ID] === "function") {{
-        await withTimeout(window["show_" + MONETAG_ID](), 25000);
-        await claimReward();
+      }} else if (MONETAG_ID) {{
+        await runMonetagAd();
       }} else {{
         statusEl.textContent = "Ad SDK not ready yet. Please retry in a moment.";
         btn.disabled = false;
@@ -3837,8 +3854,13 @@ async def _render_admin_monetization() -> tuple[str, InlineKeyboardMarkup]:
         if crypto_ready
         else "⚪ Set OXAPAY_API_KEY or NOWPAYMENTS_API_KEY"
     )
+    active_ad_label = (
+        "AdsGram + Monetag"
+        if (ADSGRAM_BLOCK_ID and MONETAG_ZONE_ID)
+        else ("AdsGram" if ADSGRAM_BLOCK_ID else "Monetag")
+    )
     miniapp_status = (
-        f"🟢 Ready ({'AdsGram' if ADSGRAM_BLOCK_ID else 'Monetag'})"
+        f"🟢 Ready ({active_ad_label})"
         if miniapp_ready
         else "⚪ Needs ADSGRAM_BLOCK_ID or MONETAG_ZONE_ID"
     )
