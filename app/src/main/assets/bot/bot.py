@@ -300,11 +300,16 @@ SUPPORT_USERNAME: str = os.getenv("SUPPORT_USERNAME", "").strip()
 PUBLIC_BASE_URL: str = (
     os.getenv("PUBLIC_BASE_URL", "").strip() or os.getenv("RENDER_EXTERNAL_URL", "").strip()
 ).rstrip("/")
+OXAPAY_API_KEY: str = os.getenv("OXAPAY_API_KEY", "").strip()
+OXAPAY_SANDBOX: bool = os.getenv("OXAPAY_SANDBOX", "false").lower() == "true"
+NOWPAYMENTS_API_KEY: str = os.getenv("NOWPAYMENTS_API_KEY", "").strip()
+NOWPAYMENTS_IPN_SECRET: str = os.getenv("NOWPAYMENTS_IPN_SECRET", "").strip()
 CRYPTO_PAY_TOKEN: str = os.getenv("CRYPTO_PAY_TOKEN", "").strip()
 CRYPTO_PAY_TESTNET: bool = os.getenv("CRYPTO_PAY_TESTNET", "false").lower() == "true"
 CRYPTO_PAY_ASSETS: str = os.getenv("CRYPTO_PAY_ASSETS", "USDT,TON,BTC").strip() or "USDT,TON,BTC"
 ADSGRAM_BLOCK_ID: str = os.getenv("ADSGRAM_BLOCK_ID", "").strip()
 ADSGRAM_SECRET: str = os.getenv("ADSGRAM_SECRET", "").strip()
+ADSGRAM_DEBUG: bool = os.getenv("ADSGRAM_DEBUG", "false").lower() == "true"
 MONETAG_ZONE_ID: str = os.getenv("MONETAG_ZONE_ID", "").strip()
 SHORTENER_API_URL: str = os.getenv("SHORTENER_API_URL", "").strip()
 SHORTENER_API_KEY: str = os.getenv("SHORTENER_API_KEY", "").strip()
@@ -931,6 +936,7 @@ class StatsDB:
         pack_id: str,
         credits: int,
         usd_amount: float,
+        provider: str = "oxapay",
     ) -> None:
         def _op() -> None:
             now = self._now()
@@ -938,9 +944,9 @@ class StatsDB:
                 conn.execute(
                     """
                     INSERT OR IGNORE INTO payments (user_id, provider, invoice_id, pack_id, credits, amount, currency, status, created_at)
-                    VALUES (?, 'crypto_pay', ?, ?, ?, ?, 'USD', 'pending', ?)
+                    VALUES (?, ?, ?, ?, ?, ?, 'USD', 'pending', ?)
                     """,
-                    (user_id, str(invoice_id), pack_id, int(credits), f"{usd_amount:.2f}", now),
+                    (user_id, str(provider), str(invoice_id), pack_id, int(credits), f"{usd_amount:.2f}", now),
                 )
 
         await asyncio.to_thread(_op)
@@ -956,37 +962,46 @@ class StatsDB:
 
         return await asyncio.to_thread(_op)
 
-    async def mark_crypto_payment_paid(
-        self, invoice_id: str, user_id: int
-    ) -> tuple[bool, int, int]:
+    def mark_crypto_payment_paid_sync(
+        self, provider: str, invoice_id: str, expected_user_id: Optional[int] = None
+    ) -> tuple[bool, int, int, int]:
         """Atomically mark a pending crypto invoice paid and grant credits.
-        Returns (newly_paid, credits_added, new_balance)."""
-        def _op() -> tuple[bool, int, int]:
-            now = self._now()
-            with self._connect() as conn:
-                conn.execute("BEGIN IMMEDIATE")
-                row = conn.execute(
-                    "SELECT * FROM payments WHERE provider = 'crypto_pay' AND invoice_id = ?",
-                    (str(invoice_id),),
-                ).fetchone()
-                if not row or int(row["user_id"]) != int(user_id):
-                    return False, 0, 0
-                if row["status"] == "paid":
-                    u = conn.execute("SELECT credits FROM users WHERE user_id = ?", (user_id,)).fetchone()
-                    return False, int(row["credits"]), int(u["credits"]) if u else 0
-                credits_added = int(row["credits"])
-                conn.execute(
-                    "UPDATE payments SET status = 'paid', paid_at = ? WHERE provider = 'crypto_pay' AND invoice_id = ?",
-                    (now, str(invoice_id)),
-                )
-                conn.execute(
-                    "UPDATE users SET credits = credits + ?, last_seen = ? WHERE user_id = ?",
-                    (credits_added, now, user_id),
-                )
-                u = conn.execute("SELECT credits FROM users WHERE user_id = ?", (user_id,)).fetchone()
-                return True, credits_added, int(u["credits"]) if u else credits_added
+        Returns (newly_paid, user_id, credits_added, new_balance)."""
+        now = self._now()
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                "SELECT * FROM payments WHERE provider = ? AND invoice_id = ?",
+                (str(provider), str(invoice_id)),
+            ).fetchone()
+            if not row:
+                return False, 0, 0, 0
+            uid = int(row["user_id"])
+            if expected_user_id is not None and uid != int(expected_user_id):
+                return False, uid, 0, 0
+            if row["status"] == "paid":
+                u = conn.execute("SELECT credits FROM users WHERE user_id = ?", (uid,)).fetchone()
+                return False, uid, int(row["credits"]), int(u["credits"]) if u else 0
+            credits_added = int(row["credits"])
+            conn.execute(
+                "UPDATE payments SET status = 'paid', paid_at = ? WHERE provider = ? AND invoice_id = ?",
+                (now, str(provider), str(invoice_id)),
+            )
+            conn.execute(
+                "UPDATE users SET credits = credits + ?, last_seen = ? WHERE user_id = ?",
+                (credits_added, now, uid),
+            )
+            u = conn.execute("SELECT credits FROM users WHERE user_id = ?", (uid,)).fetchone()
+            return True, uid, credits_added, int(u["credits"]) if u else credits_added
 
-        return await asyncio.to_thread(_op)
+    async def mark_crypto_payment_paid(
+        self, invoice_id: str, user_id: int, provider: str = "oxapay"
+    ) -> tuple[bool, int, int]:
+        """Async wrapper returning (newly_paid, credits_added, new_balance)."""
+        newly_paid, _, credits_added, new_bal = await asyncio.to_thread(
+            self.mark_crypto_payment_paid_sync, provider, invoice_id, user_id
+        )
+        return newly_paid, credits_added, new_bal
 
     async def get_recent_payments(self, limit: int = 10) -> list[dict[str, Any]]:
         def _op() -> list[dict[str, Any]]:
@@ -1131,7 +1146,7 @@ class StatsDB:
                     "SELECT COUNT(*), COALESCE(SUM(CAST(amount AS INTEGER)), 0) FROM payments WHERE provider = 'stars' AND status = 'paid'"
                 ).fetchone()
                 crypto_row = conn.execute(
-                    "SELECT COUNT(*), COALESCE(SUM(CAST(amount AS REAL)), 0.0) FROM payments WHERE provider = 'crypto_pay' AND status = 'paid'"
+                    "SELECT COUNT(*), COALESCE(SUM(CAST(amount AS REAL)), 0.0) FROM payments WHERE provider IN ('oxapay', 'nowpayments', 'crypto_pay') AND status = 'paid'"
                 ).fetchone()
                 ad_total = conn.execute(
                     "SELECT COUNT(*) FROM ad_sessions WHERE claimed = 1"
@@ -3068,8 +3083,27 @@ def _is_stars_active(settings: dict[str, str]) -> bool:
     return settings.get("stars_enabled", "1") == "1"
 
 
+def _get_active_crypto_provider() -> Optional[str]:
+    """Return active crypto gateway in priority order (OxaPay -> NOWPayments -> Crypto Pay)."""
+    if OXAPAY_API_KEY:
+        return "oxapay"
+    if NOWPAYMENTS_API_KEY:
+        return "nowpayments"
+    if CRYPTO_PAY_TOKEN:
+        return "crypto_pay"
+    return None
+
+
+def _crypto_provider_label(provider: Optional[str]) -> str:
+    return {
+        "oxapay": "OxaPay",
+        "nowpayments": "NOWPayments",
+        "crypto_pay": "CryptoBot",
+    }.get(provider or "", "Crypto")
+
+
 def _is_crypto_active(settings: dict[str, str]) -> bool:
-    return bool(CRYPTO_PAY_TOKEN) and settings.get("crypto_enabled", "1") == "1"
+    return _get_active_crypto_provider() is not None and settings.get("crypto_enabled", "1") == "1"
 
 
 def _is_miniapp_ad_active() -> bool:
@@ -3112,6 +3146,55 @@ def _append_sponsor_button(
     return InlineKeyboardMarkup(rows)
 
 
+def _oxapay_request_sync(method: str, path: str, payload: Optional[dict[str, Any]] = None) -> dict[str, Any]:
+    url = f"https://api.oxapay.com/v1/{path.lstrip('/')}"
+    data = json.dumps(payload).encode("utf-8") if payload is not None else None
+    req = urllib.request.Request(
+        url,
+        data=data,
+        headers={
+            "Content-Type": "application/json",
+            "merchant_api_key": OXAPAY_API_KEY,
+            "User-Agent": f"{BOT_BRAND_NAME}/1.0",
+        },
+        method=method,
+    )
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def _nowpayments_request_sync(method: str, path: str, payload: Optional[dict[str, Any]] = None) -> dict[str, Any]:
+    url = f"https://api.nowpayments.io/v1/{path.lstrip('/')}"
+    data = json.dumps(payload).encode("utf-8") if payload is not None else None
+    req = urllib.request.Request(
+        url,
+        data=data,
+        headers={
+            "Content-Type": "application/json",
+            "x-api-key": NOWPAYMENTS_API_KEY,
+            "User-Agent": f"{BOT_BRAND_NAME}/1.0",
+        },
+        method=method,
+    )
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def verify_oxapay_webhook(raw_body: bytes, hmac_header: str, merchant_api_key: str) -> bool:
+    if not raw_body or not hmac_header or not merchant_api_key:
+        return False
+    expected = hmac.new(merchant_api_key.encode("utf-8"), raw_body, hashlib.sha512).hexdigest()
+    return hmac.compare_digest(expected, hmac_header.strip())
+
+
+def verify_nowpayments_ipn(payload: dict[str, Any], sig_header: str, ipn_secret: str) -> bool:
+    if not payload or not sig_header or not ipn_secret:
+        return False
+    sorted_str = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+    expected = hmac.new(ipn_secret.encode("utf-8"), sorted_str.encode("utf-8"), hashlib.sha512).hexdigest()
+    return hmac.compare_digest(expected, sig_header.strip())
+
+
 def _crypto_pay_api_base() -> str:
     return (
         "https://testnet-pay.crypt.bot/api/"
@@ -3138,43 +3221,126 @@ def _crypto_pay_request_sync(method: str, payload: dict[str, Any]) -> dict[str, 
 
 
 async def _create_crypto_invoice(
-    user_id: int, pack: dict[str, Any]
-) -> Optional[dict[str, Any]]:
-    if not CRYPTO_PAY_TOKEN:
+    user_id: int, pack: dict[str, Any], provider: Optional[str] = None
+) -> Optional[dict[str, str]]:
+    """Create a crypto invoice on OxaPay, NOWPayments, or Crypto Pay.
+    Returns {'provider', 'invoice_id', 'pay_url'} or None."""
+    prov = provider or _get_active_crypto_provider()
+    if not prov:
         return None
-    payload = {
-        "currency_type": "fiat",
-        "fiat": "USD",
-        "accepted_assets": CRYPTO_PAY_ASSETS,
-        "amount": f"{float(pack['usd']):.2f}",
-        "description": f"{BOT_BRAND_NAME}: {pack['credits']} download credits ({pack['label']})",
-        "payload": f"crypto:{pack['id']}:{user_id}",
-        "expires_in": 3600,
-    }
+    order_ref = f"dl_{user_id}_{pack['id']}_{secrets.token_hex(4)}"
+    desc = f"{BOT_BRAND_NAME}: {pack['credits']} download credits ({pack['label']})"
+    return_url = f"https://t.me/{BOT_USERNAME_CACHE}" if BOT_USERNAME_CACHE else ""
+
     try:
-        res = await asyncio.to_thread(_crypto_pay_request_sync, "createInvoice", payload)
-        if res.get("ok") and isinstance(res.get("result"), dict):
-            return res["result"]
-        logger.warning("Crypto Pay createInvoice error: %s", res)
+        if prov == "oxapay":
+            payload: dict[str, Any] = {
+                "amount": float(pack["usd"]),
+                "currency": "USD",
+                "lifetime": 60,
+                "fee_paid_by_payer": 0,
+                "order_id": order_ref,
+                "description": desc,
+                "sandbox": OXAPAY_SANDBOX,
+            }
+            if PUBLIC_BASE_URL:
+                payload["callback_url"] = f"{PUBLIC_BASE_URL}/webhook/oxapay"
+            if return_url:
+                payload["return_url"] = return_url
+            res = await asyncio.to_thread(_oxapay_request_sync, "POST", "payment/invoice", payload)
+            data = res.get("data") or {}
+            track_id = str(data.get("track_id") or "").strip()
+            pay_url = str(data.get("payment_url") or "").strip()
+            if track_id and pay_url:
+                return {"provider": "oxapay", "invoice_id": track_id, "pay_url": pay_url}
+            logger.warning("OxaPay create invoice error: %s", res)
+            return None
+
+        if prov == "nowpayments":
+            payload = {
+                "price_amount": float(pack["usd"]),
+                "price_currency": "usd",
+                "order_id": order_ref,
+                "order_description": desc,
+            }
+            if PUBLIC_BASE_URL:
+                payload["ipn_callback_url"] = f"{PUBLIC_BASE_URL}/webhook/nowpayments"
+            if return_url:
+                payload["success_url"] = return_url
+                payload["cancel_url"] = return_url
+            res = await asyncio.to_thread(_nowpayments_request_sync, "POST", "invoice", payload)
+            inv_id = str(res.get("id") or "").strip()
+            pay_url = str(res.get("invoice_url") or "").strip()
+            if inv_id and pay_url:
+                return {"provider": "nowpayments", "invoice_id": inv_id, "pay_url": pay_url}
+            logger.warning("NOWPayments create invoice error: %s", res)
+            return None
+
+        if prov == "crypto_pay":
+            payload = {
+                "currency_type": "fiat",
+                "fiat": "USD",
+                "accepted_assets": CRYPTO_PAY_ASSETS,
+                "amount": f"{float(pack['usd']):.2f}",
+                "description": desc,
+                "payload": f"crypto:{pack['id']}:{user_id}",
+                "expires_in": 3600,
+            }
+            res = await asyncio.to_thread(_crypto_pay_request_sync, "createInvoice", payload)
+            result = res.get("result") or {}
+            inv_id = str(result.get("invoice_id") or "").strip()
+            pay_url = str(result.get("bot_invoice_url") or result.get("pay_url") or "").strip()
+            if res.get("ok") and inv_id and pay_url:
+                return {"provider": "crypto_pay", "invoice_id": inv_id, "pay_url": pay_url}
+            logger.warning("Crypto Pay createInvoice error: %s", res)
+            return None
     except Exception as exc:
-        logger.warning("Crypto Pay request failed: %s", exc)
+        logger.warning("Crypto invoice creation failed (%s): %s", prov, exc)
     return None
 
 
-async def _check_crypto_invoice_paid(invoice_id: str) -> Optional[str]:
-    """Return Crypto Pay invoice status ('paid', 'active', 'expired') or None on error."""
-    if not CRYPTO_PAY_TOKEN:
-        return None
+async def _check_crypto_invoice_paid(provider: str, invoice_id: str) -> Optional[str]:
+    """Return normalized invoice status ('paid', 'pending', 'expired') or None on error."""
     try:
-        res = await asyncio.to_thread(
-            _crypto_pay_request_sync, "getInvoices", {"invoice_ids": str(invoice_id)}
-        )
-        if res.get("ok"):
-            items = (res.get("result") or {}).get("items") or []
-            if items and isinstance(items[0], dict):
-                return str(items[0].get("status") or "")
+        if provider == "oxapay" and OXAPAY_API_KEY:
+            res = await asyncio.to_thread(_oxapay_request_sync, "GET", f"payment/{urllib.parse.quote(invoice_id, safe='')}")
+            st = str((res.get("data") or {}).get("status") or "").lower()
+            if st in {"paid", "complete", "completed"}:
+                return "paid"
+            if st in {"expired", "failed", "rejected"}:
+                return "expired"
+            return "pending"
+
+        if provider == "nowpayments" and NOWPAYMENTS_API_KEY:
+            q = urllib.parse.urlencode({"invoiceId": invoice_id, "limit": 10, "sortBy": "created_at", "orderBy": "desc"})
+            res = await asyncio.to_thread(_nowpayments_request_sync, "GET", f"payment/?{q}")
+            items = res.get("data") or []
+            saw_expired = False
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                st = str(item.get("payment_status") or "").lower()
+                if st in {"finished", "confirmed"}:
+                    return "paid"
+                if st in {"expired", "failed"}:
+                    saw_expired = True
+            return "expired" if (saw_expired and items) else "pending"
+
+        if provider == "crypto_pay" and CRYPTO_PAY_TOKEN:
+            res = await asyncio.to_thread(
+                _crypto_pay_request_sync, "getInvoices", {"invoice_ids": str(invoice_id)}
+            )
+            if res.get("ok"):
+                items = (res.get("result") or {}).get("items") or []
+                if items and isinstance(items[0], dict):
+                    st = str(items[0].get("status") or "").lower()
+                    if st == "paid":
+                        return "paid"
+                    if st == "expired":
+                        return "expired"
+                    return "pending"
     except Exception as exc:
-        logger.warning("Crypto Pay getInvoices failed: %s", exc)
+        logger.warning("Crypto status check failed (%s %s): %s", provider, invoice_id, exc)
     return None
 
 
@@ -3250,6 +3416,7 @@ def _build_ad_webapp_html(token: str, reward_credits: int) -> str:
     safe_brand = html.escape(BOT_BRAND_NAME)
     safe_token_js = json.dumps(token)
     safe_adsgram_id_js = json.dumps(ADSGRAM_BLOCK_ID)
+    safe_adsgram_debug_js = "true" if ADSGRAM_DEBUG else "false"
     safe_monetag_id_js = json.dumps(MONETAG_ZONE_ID)
     adsgram_script = '<script src="https://sad.adsgram.ai/js/sad.min.js"></script>' if ADSGRAM_BLOCK_ID else ""
     monetag_script = (
@@ -3293,7 +3460,7 @@ def _build_ad_webapp_html(token: str, reward_credits: int) -> str:
     box-shadow: 0 8px 24px rgba(124,58,237,0.35);
   }}
   button:disabled {{ opacity: 0.6; cursor: not-allowed; }}
-  .status {{ margin-top: 16px; font-size: 14px; color: #e2e8f0; min-height: 20px; }}
+  .status {{ margin-top: 16px; font-size: 14px; color: #e2e8f0; min-height: 20px; line-height: 1.4; }}
 </style>
 </head>
 <body>
@@ -3309,11 +3476,49 @@ def _build_ad_webapp_html(token: str, reward_credits: int) -> str:
   if (tg) {{ tg.ready(); tg.expand(); }}
   const SESSION_TOKEN = {safe_token_js};
   const ADSGRAM_ID = {safe_adsgram_id_js};
+  const ADSGRAM_DEBUG = {safe_adsgram_debug_js};
   const MONETAG_ID = {safe_monetag_id_js};
   const btn = document.getElementById("watchBtn");
   const statusEl = document.getElementById("status");
+  let adController = null;
+  let claimed = false;
+
+  if (ADSGRAM_ID && window.Adsgram) {{
+    try {{
+      adController = window.Adsgram.init({{
+        blockId: String(ADSGRAM_ID),
+        debug: ADSGRAM_DEBUG,
+        debugBannerType: "RewardedVideo"
+      }});
+      if (adController && typeof adController.addEventListener === "function") {{
+        adController.addEventListener("onBannerNotFound", () => {{
+          if (!claimed) {{
+            statusEl.textContent = "No ads available right now. Check block approval or try again later.";
+            btn.disabled = false;
+          }}
+        }});
+        adController.addEventListener("onError", (ev) => {{
+          if (!claimed) {{
+            const msg = (ev && (ev.description || ev.message)) || "Ad load error";
+            statusEl.textContent = "⚠️ " + msg;
+            btn.disabled = false;
+          }}
+        }});
+        adController.addEventListener("onSkip", () => {{
+          if (!claimed) {{
+            statusEl.textContent = "Ad skipped before completion. Try again to earn credits.";
+            btn.disabled = false;
+          }}
+        }});
+      }}
+    }} catch (initErr) {{
+      statusEl.textContent = "⚠️ Init error: " + ((initErr && initErr.message) || String(initErr));
+    }}
+  }}
 
   async function claimReward() {{
+    if (claimed) return;
+    claimed = true;
     statusEl.textContent = "Verifying reward...";
     const initData = tg ? (tg.initData || "") : "";
     const resp = await fetch("/ad/complete", {{
@@ -3327,28 +3532,53 @@ def _build_ad_webapp_html(token: str, reward_credits: int) -> str:
       btn.textContent = "Claimed!";
       setTimeout(() => {{ if (tg) tg.close(); }}, 1500);
     }} else {{
+      claimed = false;
       statusEl.textContent = "⚠️ Could not claim: " + (data.error || "try again");
       btn.disabled = false;
     }}
+  }}
+
+  function withTimeout(promise, ms) {{
+    return Promise.race([
+      promise,
+      new Promise((_, reject) => setTimeout(() => reject({{ description: "Ad timed out (slow connection or block still pending approval)." }}), ms))
+    ]);
   }}
 
   async function startAd() {{
     btn.disabled = true;
     statusEl.textContent = "Loading ad...";
     try {{
-      if (ADSGRAM_ID && window.Adsgram) {{
-        const ctrl = window.Adsgram.init({{ blockId: ADSGRAM_ID }});
-        await ctrl.show();
+      if (ADSGRAM_ID) {{
+        if (!window.Adsgram) {{
+          statusEl.textContent = "⚠️ AdsGram SDK failed to load. Check internet / ad blocker.";
+          btn.disabled = false;
+          return;
+        }}
+        if (!adController) {{
+          adController = window.Adsgram.init({{
+            blockId: String(ADSGRAM_ID),
+            debug: ADSGRAM_DEBUG,
+            debugBannerType: "RewardedVideo"
+          }});
+        }}
+        const res = await withTimeout(adController.show(), 20000);
+        if (res && res.done === false) {{
+          statusEl.textContent = "⚠️ " + (res.description || "Ad was not completed.");
+          btn.disabled = false;
+          return;
+        }}
         await claimReward();
       }} else if (MONETAG_ID && typeof window["show_" + MONETAG_ID] === "function") {{
-        await window["show_" + MONETAG_ID]();
+        await withTimeout(window["show_" + MONETAG_ID](), 25000);
         await claimReward();
       }} else {{
         statusEl.textContent = "Ad SDK not ready yet. Please retry in a moment.";
         btn.disabled = false;
       }}
     }} catch (err) {{
-      statusEl.textContent = "Ad closed before completion. Try again to earn credits.";
+      const desc = (err && (err.description || err.message)) || "No ad available or ad closed early.";
+      statusEl.textContent = "⚠️ " + desc;
       btn.disabled = false;
     }}
   }}
@@ -3426,7 +3656,8 @@ async def _render_store_view(
         lines.append("")
 
     if crypto_on:
-        lines.append(f"₿ <b>Pay with Crypto</b> ({html.escape(CRYPTO_PAY_ASSETS)} via CryptoBot):")
+        prov_label = _crypto_provider_label(_get_active_crypto_provider())
+        lines.append(f"₿ <b>Pay with Crypto</b> (USDT, BTC, TON, LTC &amp; more via {html.escape(prov_label)}):")
         for p in packs:
             rows.append(
                 [InlineKeyboardButton(f"₿ {p['credits']} Credits — ${p['usd']:.2f}", callback_data=f"buy:crypto:{p['id']}")]
@@ -3595,15 +3826,16 @@ async def _render_admin_monetization() -> tuple[str, InlineKeyboardMarkup]:
     mstats = await DB.get_monetization_stats()
     stars_on = _is_stars_active(settings)
     crypto_toggle = settings.get("crypto_enabled", "1") == "1"
-    crypto_ready = bool(CRYPTO_PAY_TOKEN)
+    active_prov = _get_active_crypto_provider()
+    crypto_ready = active_prov is not None
     sponsor_on = _is_sponsor_active(settings)
     miniapp_ready = _is_miniapp_ad_active()
     shortener_ready = _is_shortener_active()
 
     crypto_status = (
-        ("🟢 ON" if crypto_toggle else "🔴 OFF")
+        (f"🟢 ON ({_crypto_provider_label(active_prov)})" if crypto_toggle else f"🔴 OFF ({_crypto_provider_label(active_prov)})")
         if crypto_ready
-        else "⚪ Needs CRYPTO_PAY_TOKEN"
+        else "⚪ Set OXAPAY_API_KEY or NOWPAYMENTS_API_KEY"
     )
     miniapp_status = (
         f"🟢 Ready ({'AdsGram' if ADSGRAM_BLOCK_ID else 'Monetag'})"
@@ -3619,7 +3851,7 @@ async def _render_admin_monetization() -> tuple[str, InlineKeyboardMarkup]:
         "💰 <b>Monetization Control Center</b>\n\n"
         f"⭐ <b>Telegram Stars:</b> {'🟢 ON' if stars_on else '🔴 OFF'}\n"
         f"   Orders: <b>{mstats['stars_orders']}</b> • Total: <b>{mstats['stars_total']} ⭐</b>\n\n"
-        f"₿ <b>Crypto Pay (@CryptoBot):</b> {crypto_status}\n"
+        f"₿ <b>Crypto Payments:</b> {crypto_status}\n"
         f"   Orders: <b>{mstats['crypto_orders']}</b> • Total: <b>${mstats['crypto_usd_total']:.2f}</b>\n\n"
         f"📺 <b>Mini App Ads:</b> {miniapp_status}\n"
         f"🔗 <b>Shortener Ads:</b> {shortener_status}\n"
@@ -4796,10 +5028,11 @@ async def handle_quality_callback(update: Update, context: ContextTypes.DEFAULT_
                 await _send_stars_invoice(query.message.chat_id, context, user.id, pack)
             return
         if method == "crypto":
-            if not _is_crypto_active(settings):
+            prov = _get_active_crypto_provider()
+            if not prov or not _is_crypto_active(settings):
                 await _respond_callback(query, "⚠️ Crypto payments are currently disabled.", InlineKeyboardMarkup([[InlineKeyboardButton("⬅ Back", callback_data="dash:store")]]))
                 return
-            inv = await _create_crypto_invoice(user.id, pack)
+            inv = await _create_crypto_invoice(user.id, pack, provider=prov)
             if not inv or not inv.get("invoice_id"):
                 await _respond_callback(
                     query,
@@ -4807,28 +5040,31 @@ async def handle_quality_callback(update: Update, context: ContextTypes.DEFAULT_
                     InlineKeyboardMarkup([[InlineKeyboardButton("⬅ Back to Store", callback_data="dash:store")]]),
                 )
                 return
+            used_prov = inv["provider"]
+            prov_label = _crypto_provider_label(used_prov)
             inv_id = str(inv["invoice_id"])
-            pay_url = inv.get("bot_invoice_url") or inv.get("pay_url") or ""
+            pay_url = str(inv["pay_url"])
             await DB.create_pending_crypto_payment(
                 user_id=user.id,
                 invoice_id=inv_id,
                 pack_id=pack["id"],
                 credits=int(pack["credits"]),
                 usd_amount=float(pack["usd"]),
+                provider=used_prov,
             )
             btn_rows: list[list[InlineKeyboardButton]] = []
             if _safe_http_url(pay_url):
-                btn_rows.append([InlineKeyboardButton(f"₿ Pay ${pack['usd']:.2f} in CryptoBot", url=pay_url)])
-            btn_rows.append([InlineKeyboardButton("✅ I Paid — Verify Payment", callback_data=f"verify_crypto:{inv_id}")])
+                btn_rows.append([InlineKeyboardButton(f"₿ Pay ${pack['usd']:.2f} ({prov_label})", url=pay_url)])
+            btn_rows.append([InlineKeyboardButton("✅ I Paid — Verify Payment", callback_data=f"verify_crypto:{used_prov}:{inv_id}")])
             btn_rows.append([InlineKeyboardButton("⬅ Back to Store", callback_data="dash:store")])
             await _respond_callback(
                 query,
-                f"₿ <b>Crypto Invoice Created</b>\n\n"
+                f"₿ <b>Crypto Invoice Created ({html.escape(prov_label)})</b>\n\n"
                 f"Pack: <b>{pack['credits']} credits</b> ({html.escape(pack['label'])})\n"
-                f"Amount: <b>${pack['usd']:.2f} USD</b> ({html.escape(CRYPTO_PAY_ASSETS)})\n"
+                f"Amount: <b>${pack['usd']:.2f} USD</b> (USDT, BTC, TON, LTC &amp; more)\n"
                 f"Invoice ID: <code>{html.escape(inv_id)}</code>\n\n"
-                "1. Tap <b>Pay in CryptoBot</b> to complete payment.\n"
-                "2. Come back and tap <b>✅ I Paid — Verify Payment</b>!",
+                f"1. Tap <b>Pay ({html.escape(prov_label)})</b> to send crypto.\n"
+                "2. Come back and tap <b>✅ I Paid — Verify Payment</b> (or wait for auto-credit)!",
                 InlineKeyboardMarkup(btn_rows),
             )
             return
@@ -4836,8 +5072,12 @@ async def handle_quality_callback(update: Update, context: ContextTypes.DEFAULT_
 
     if data.startswith("verify_crypto:"):
         await query.answer()
-        inv_id = data.split(":", 1)[1].strip()
-        rec = await DB.get_payment_record("crypto_pay", inv_id)
+        vparts = data.split(":")
+        if len(vparts) == 3:
+            prov, inv_id = vparts[1].strip(), vparts[2].strip()
+        else:
+            prov, inv_id = "crypto_pay", vparts[1].strip()
+        rec = await DB.get_payment_record(prov, inv_id)
         if not rec or int(rec["user_id"]) != user.id:
             await query.answer("Invoice not found.", show_alert=True)
             return
@@ -4848,9 +5088,9 @@ async def handle_quality_callback(update: Update, context: ContextTypes.DEFAULT_
                 InlineKeyboardMarkup([[InlineKeyboardButton("🏠 Home Menu", callback_data="dash:home")]]),
             )
             return
-        status_str = await _check_crypto_invoice_paid(inv_id)
+        status_str = await _check_crypto_invoice_paid(prov, inv_id)
         if status_str == "paid":
-            newly_paid, added, new_bal = await DB.mark_crypto_payment_paid(inv_id, user.id)
+            newly_paid, added, new_bal = await DB.mark_crypto_payment_paid(inv_id, user.id, provider=prov)
             if newly_paid:
                 await _respond_callback(
                     query,
@@ -4873,7 +5113,7 @@ async def handle_quality_callback(update: Update, context: ContextTypes.DEFAULT_
                 InlineKeyboardMarkup([[InlineKeyboardButton("💎 Buy Credits", callback_data="dash:store")]]),
             )
         else:
-            await query.answer("Payment not received yet. Try again in a few seconds!", show_alert=True)
+            await query.answer("Payment not confirmed yet. Try again shortly after transfer!", show_alert=True)
         return
 
     if data == "earn:short":
@@ -5098,11 +5338,22 @@ def start_health_server_if_needed() -> None:
 
             if path == "/ad":
                 token = (qs.get("t") or [""])[0].strip()
-                if not token or not (ADSGRAM_BLOCK_ID or MONETAG_ZONE_ID):
+                if not token:
                     self._send_html(
-                        400,
+                        200,
                         _build_claim_page_html(
-                            False, "Ad Unavailable", "Rewarded ads are not configured yet.", BOT_USERNAME_CACHE
+                            True,
+                            f"{BOT_BRAND_NAME} Rewards",
+                            "Open Free Credits inside the bot to watch a short sponsor video and earn download credits.",
+                            BOT_USERNAME_CACHE,
+                        ),
+                    )
+                    return
+                if not (ADSGRAM_BLOCK_ID or MONETAG_ZONE_ID):
+                    self._send_html(
+                        200,
+                        _build_claim_page_html(
+                            False, "Ad Unavailable", "Rewarded ads are being set up. Check back shortly!", BOT_USERNAME_CACHE
                         ),
                     )
                     return
@@ -5196,7 +5447,8 @@ def start_health_server_if_needed() -> None:
 
         def do_POST(self) -> None:
             parsed = urlparse(self.path)
-            if parsed.path.rstrip("/") != "/ad/complete":
+            path = parsed.path.rstrip("/")
+            if path not in {"/ad/complete", "/webhook/oxapay", "/webhook/nowpayments"}:
                 self.send_response(404)
                 self.end_headers()
                 return
@@ -5205,14 +5457,64 @@ def start_health_server_if_needed() -> None:
             except ValueError:
                 self._send_json(400, {"ok": False, "error": "bad_length"})
                 return
-            if length <= 0 or length > 16384:
+            if length <= 0 or length > 65536:
                 self._send_json(400, {"ok": False, "error": "bad_body_size"})
                 return
+            raw_bytes = self.rfile.read(length)
             try:
-                body = json.loads(self.rfile.read(length).decode("utf-8"))
+                body = json.loads(raw_bytes.decode("utf-8"))
             except Exception:
                 self._send_json(400, {"ok": False, "error": "invalid_json"})
                 return
+
+            if path == "/webhook/oxapay":
+                sig = self.headers.get("HMAC") or self.headers.get("hmac") or ""
+                if not verify_oxapay_webhook(raw_bytes, sig, OXAPAY_API_KEY):
+                    self._send_json(403, {"ok": False, "error": "invalid_hmac"})
+                    return
+                st = str(body.get("status") or "").lower()
+                track_id = str(body.get("track_id") or body.get("trackId") or "").strip()
+                if st in {"paid", "complete", "completed"} and track_id:
+                    newly_paid, uid, added, bal = DB.mark_crypto_payment_paid_sync("oxapay", track_id)
+                    if newly_paid:
+                        threading.Thread(
+                            target=_notify_user_credits_sync,
+                            args=(
+                                uid,
+                                f"🎉 <b>OxaPay Payment Confirmed!</b>\nAdded <b>+{added} credits</b> • Balance: <b>{bal}</b>",
+                            ),
+                            daemon=True,
+                        ).start()
+                raw_ok = b"ok"
+                self.send_response(200)
+                self.send_header("Content-Type", "text/plain")
+                self.send_header("Content-Length", str(len(raw_ok)))
+                self.end_headers()
+                self.wfile.write(raw_ok)
+                return
+
+            if path == "/webhook/nowpayments":
+                sig = self.headers.get("x-nowpayments-sig") or self.headers.get("X-Nowpayments-Sig") or ""
+                if not verify_nowpayments_ipn(body, sig, NOWPAYMENTS_IPN_SECRET):
+                    self._send_json(403, {"ok": False, "error": "invalid_sig"})
+                    return
+                st = str(body.get("payment_status") or "").lower()
+                inv_id = str(body.get("invoice_id") or "").strip()
+                if st in {"finished", "confirmed"} and inv_id:
+                    newly_paid, uid, added, bal = DB.mark_crypto_payment_paid_sync("nowpayments", inv_id)
+                    if newly_paid:
+                        threading.Thread(
+                            target=_notify_user_credits_sync,
+                            args=(
+                                uid,
+                                f"🎉 <b>NOWPayments Confirmed!</b>\nAdded <b>+{added} credits</b> • Balance: <b>{bal}</b>",
+                            ),
+                            daemon=True,
+                        ).start()
+                self._send_json(200, {"ok": True})
+                return
+
+            # /ad/complete
             token = str(body.get("token") or "").strip()
             init_data = str(body.get("initData") or "").strip()
             verified_uid = verify_telegram_init_data(init_data, BOT_TOKEN)
