@@ -835,6 +835,35 @@ class StatsDB:
 
         return await asyncio.to_thread(_op)
 
+    async def list_users_page(
+        self, page: int = 0, page_size: int = 10
+    ) -> tuple[list[dict[str, Any]], int, int, int, int, int]:
+        """Return (rows, total_users, active_users, blocked_users, safe_page, total_pages)."""
+        def _op() -> tuple[list[dict[str, Any]], int, int, int, int, int]:
+            with self._connect() as conn:
+                total = int(conn.execute("SELECT COUNT(*) FROM users").fetchone()[0] or 0)
+                blocked = int(
+                    conn.execute("SELECT COUNT(*) FROM users WHERE COALESCE(is_blocked, 0) = 1").fetchone()[0] or 0
+                )
+                active = max(0, total - blocked)
+                total_pages = max(1, (total + page_size - 1) // page_size)
+                safe_page = max(0, min(page, total_pages - 1))
+                offset = safe_page * page_size
+                rows = conn.execute(
+                    """
+                    SELECT user_id, username, first_name, credits, total_downloads,
+                           referral_count, COALESCE(is_blocked, 0) AS is_blocked,
+                           first_seen, last_seen
+                    FROM users
+                    ORDER BY last_seen DESC, first_seen DESC, user_id DESC
+                    LIMIT ? OFFSET ?
+                    """,
+                    (page_size, offset),
+                ).fetchall()
+                return [dict(r) for r in rows], total, active, blocked, safe_page, total_pages
+
+        return await asyncio.to_thread(_op)
+
     async def get_user_download_history(self, user_id: int, limit: int = 10) -> list[dict[str, Any]]:
         def _op() -> list[dict[str, Any]]:
             with self._connect() as conn:
@@ -855,7 +884,9 @@ class StatsDB:
     async def get_broadcast_recipients(self) -> list[int]:
         def _op() -> list[int]:
             with self._connect() as conn:
-                rows = conn.execute("SELECT user_id FROM users WHERE is_blocked = 0").fetchall()
+                rows = conn.execute(
+                    "SELECT user_id FROM users WHERE COALESCE(is_blocked, 0) = 0 ORDER BY last_seen DESC"
+                ).fetchall()
                 return [int(r["user_id"]) for r in rows]
 
         return await asyncio.to_thread(_op)
@@ -4501,6 +4532,7 @@ async def handle_myid(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     user = update.effective_user
     if not user or not update.message:
         return
+    await DB.register_user(user.id, user.username, user.first_name)
     await update.message.reply_text(
         f"🆔 Your Telegram User ID: <code>{user.id}</code>\n\n"
         f"Paste this number into <code>ADMIN_IDS</code> in Render → Environment to unlock /admin.",
@@ -4541,6 +4573,7 @@ async def handle_admin(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         return
     user = update.effective_user
     assert user is not None and update.message is not None
+    await DB.register_user(user.id, user.username, user.first_name)
     ADMIN_INPUT_STATE.pop(user.id, None)
     text, kb = await _render_admin_home()
     await update.message.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=kb)
@@ -4732,28 +4765,150 @@ async def handle_unblock_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE)
     await update.message.reply_text(msg, parse_mode=ParseMode.HTML)
 
 
+async def _send_broadcast_item(
+    bot: Any,
+    chat_id: int,
+    payload: dict[str, Any],
+) -> None:
+    """Deliver a broadcast payload reliably across text, formatted text, and media."""
+    if payload.get("is_command_text"):
+        await bot.send_message(
+            chat_id=chat_id,
+            text=payload.get("text") or "",
+            parse_mode=ParseMode.HTML,
+            disable_web_page_preview=True,
+        )
+        return
+    try:
+        await bot.copy_message(
+            chat_id=chat_id,
+            from_chat_id=payload["from_chat_id"],
+            message_id=payload["message_id"],
+        )
+    except BadRequest:
+        if payload.get("plain_text"):
+            await bot.send_message(
+                chat_id=chat_id,
+                text=payload["plain_text"],
+                disable_web_page_preview=True,
+            )
+        else:
+            raise
+
+
+def _broadcast_confirm_keyboard(recipient_count: int) -> InlineKeyboardMarkup:
+    rows: list[list[InlineKeyboardButton]] = []
+    if recipient_count > 0:
+        rows.append(
+            [InlineKeyboardButton(f"🚀 Send to {recipient_count} user(s)", callback_data="adm:bc_send")]
+        )
+    rows.append(
+        [
+            InlineKeyboardButton("🧪 Send Test to Me", callback_data="adm:bc_test"),
+            InlineKeyboardButton("✖ Cancel", callback_data="adm:menu"),
+        ]
+    )
+    return InlineKeyboardMarkup(rows)
+
+
+def _format_user_row(index: int, u: dict[str, Any]) -> str:
+    st = "🚫" if u.get("is_blocked") else "🟢"
+    adm = " 🛡" if int(u["user_id"]) in ADMIN_IDS else ""
+    first_name = str(u.get("first_name") or "").strip()
+    username = str(u.get("username") or "").strip().lstrip("@")
+    if first_name and username:
+        label = f"{first_name[:18]} (@{username[:18]})"
+    elif username:
+        label = f"@{username[:24]}"
+    elif first_name:
+        label = first_name[:28]
+    else:
+        label = "Telegram User"
+    last_seen = str(u.get("last_seen") or "")[:10]
+    seen_part = f" • {last_seen}" if last_seen else ""
+    return (
+        f"{index}. {st} <b>{html.escape(label)}</b>{adm}\n"
+        f"    ID: <code>{u['user_id']}</code> • 🎟{u['credits']} • 📥{u['total_downloads']} • 👥{u['referral_count']}{seen_part}"
+    )
+
+
+async def _render_admin_users_page(page: int = 0) -> tuple[str, InlineKeyboardMarkup]:
+    users, total, active, blocked, safe_page, total_pages = await DB.list_users_page(page, page_size=10)
+    if not users:
+        body = (
+            "<i>No users registered in the database yet.</i>\n\n"
+            "Note: On Render Free, SQLite resets after each redeploy. "
+            "Users appear automatically as soon as they send /start or a link."
+        )
+    else:
+        start_num = safe_page * 10 + 1
+        body = "\n".join(_format_user_row(start_num + idx, u) for idx, u in enumerate(users))
+    header = (
+        f"👥 <b>Users List</b> — Total: <b>{total}</b> "
+        f"(🟢 {active} • 🚫 {blocked})\n"
+        f"Page <b>{safe_page + 1}/{total_pages}</b>\n\n"
+    )
+    rows: list[list[InlineKeyboardButton]] = []
+    if total_pages > 1:
+        nav: list[InlineKeyboardButton] = []
+        if safe_page > 0:
+            nav.append(InlineKeyboardButton("⬅ Prev", callback_data=f"adm:users:{safe_page - 1}"))
+        nav.append(InlineKeyboardButton("🔄 Refresh", callback_data=f"adm:users:{safe_page}"))
+        if safe_page + 1 < total_pages:
+            nav.append(InlineKeyboardButton("Next ➡", callback_data=f"adm:users:{safe_page + 1}"))
+        rows.append(nav)
+    else:
+        rows.append([InlineKeyboardButton("🔄 Refresh", callback_data="adm:users:0")])
+    rows.append(
+        [
+            InlineKeyboardButton("💳 Manage Credits", callback_data="adm:credits"),
+            InlineKeyboardButton("🚫 Block / Unblock", callback_data="adm:block"),
+        ]
+    )
+    rows.append([InlineKeyboardButton("⬅ Back", callback_data="adm:menu")])
+    return (
+        header
+        + body
+        + "\n\n<i>Commands: <code>/user ID</code> • <code>/addcredits ID N</code> • <code>/block ID</code></i>",
+        InlineKeyboardMarkup(rows),
+    )
+
+
 async def _prepare_broadcast_preview(update: Update, user_id: int) -> None:
     assert update.message is not None
     recipients = await DB.get_broadcast_recipients()
+    is_media = bool(
+        update.message.photo
+        or update.message.video
+        or update.message.document
+        or update.message.animation
+        or update.message.voice
+        or update.message.audio
+        or update.message.sticker
+    )
     PENDING_BROADCAST[user_id] = {
         "from_chat_id": update.message.chat_id,
         "message_id": update.message.message_id,
         "text": update.message.text_html if update.message.text else None,
-        "is_media": bool(update.message.photo or update.message.video or update.message.document or update.message.animation),
+        "plain_text": update.message.text or update.message.caption or None,
+        "is_media": is_media,
+        "is_command_text": False,
         "count": len(recipients),
     }
-    kb = InlineKeyboardMarkup(
-        [
-            [
-                InlineKeyboardButton(f"🚀 Send to {len(recipients)} user(s)", callback_data="adm:bc_send"),
-                InlineKeyboardButton("✖ Cancel", callback_data="adm:menu"),
-            ]
-        ]
+    empty_note = (
+        "\n\n⚠️ <b>0 active users found in DB.</b>\n"
+        "On Render Free, the SQLite database resets on every redeploy — "
+        "users must send /start or a message to be saved in the recipient list."
+        if len(recipients) == 0
+        else ""
     )
     await update.message.reply_text(
-        f"📣 <b>Confirm Broadcast</b>\n\nReady to send this message to <b>{len(recipients)}</b> active user(s)?",
+        f"📣 <b>Confirm Broadcast</b>\n\n"
+        f"Recipients: <b>{len(recipients)}</b> active user(s)\n"
+        f"Type: <b>{'Media / File' if is_media else 'Message'}</b>"
+        f"{empty_note}",
         parse_mode=ParseMode.HTML,
-        reply_markup=kb,
+        reply_markup=_broadcast_confirm_keyboard(len(recipients)),
     )
 
 
@@ -4762,12 +4917,13 @@ async def handle_broadcast_cmd(update: Update, context: ContextTypes.DEFAULT_TYP
         return
     user = update.effective_user
     assert user is not None and update.message is not None
+    await DB.register_user(user.id, user.username, user.first_name)
     raw = update.message.text or ""
     body = raw.partition(" ")[2].strip()
     if not body:
         ADMIN_INPUT_STATE[user.id] = "broadcast"
         await update.message.reply_text(
-            "📣 <b>Broadcast Mode</b>\n\nSend the announcement message (text, photo, or video) now, or tap Cancel.",
+            "📣 <b>Broadcast Mode</b>\n\nSend the announcement message (text, photo, video, doc, or voice) now, or tap Cancel.",
             parse_mode=ParseMode.HTML,
             reply_markup=_admin_cancel_keyboard(),
         )
@@ -4777,22 +4933,23 @@ async def handle_broadcast_cmd(update: Update, context: ContextTypes.DEFAULT_TYP
         "from_chat_id": update.message.chat_id,
         "message_id": update.message.message_id,
         "text": html.escape(body),
+        "plain_text": body,
         "is_media": False,
+        "is_command_text": True,
         "count": len(recipients),
     }
-    kb = InlineKeyboardMarkup(
-        [
-            [
-                InlineKeyboardButton(f"🚀 Send to {len(recipients)} user(s)", callback_data="adm:bc_send"),
-                InlineKeyboardButton("✖ Cancel", callback_data="adm:menu"),
-            ]
-        ]
+    empty_note = (
+        "\n\n⚠️ <b>0 active users found in DB.</b>\n"
+        "On Render Free, SQLite resets after redeploys — ask users to send /start first."
+        if len(recipients) == 0
+        else ""
     )
     await update.message.reply_text(
         f"📣 <b>Confirm Broadcast</b>\n\nPreview:\n{html.escape(body[:600])}\n\n"
-        f"Send to <b>{len(recipients)}</b> active user(s)?",
+        f"Send to <b>{len(recipients)}</b> active user(s)?"
+        f"{empty_note}",
         parse_mode=ParseMode.HTML,
-        reply_markup=kb,
+        reply_markup=_broadcast_confirm_keyboard(len(recipients)),
     )
 
 
@@ -4994,6 +5151,7 @@ async def _handle_admin_callback(update: Update, context: ContextTypes.DEFAULT_T
     if user.id not in ADMIN_IDS:
         await query.answer("Admin only.", show_alert=True)
         return
+    await DB.register_user(user.id, user.username, user.first_name)
 
     if action == "adm:close":
         ADMIN_INPUT_STATE.pop(user.id, None)
@@ -5099,32 +5257,15 @@ async def _handle_admin_callback(update: Update, context: ContextTypes.DEFAULT_T
         )
         return
 
-    if action == "adm:users":
-        users = await DB.list_recent_users(12)
-        if not users:
-            body = "No users registered yet."
-        else:
-            lines = []
-            for u in users:
-                st = "🚫" if u["is_blocked"] else "🟢"
-                uname = f"@{u['username']}" if u["username"] else (u["first_name"] or "User")
-                lines.append(
-                    f"{st} <code>{u['user_id']}</code> {html.escape(str(uname)[:18])} • "
-                    f"🎟{u['credits']} • 📥{u['total_downloads']} • 👥{u['referral_count']}"
-                )
-            body = "\n".join(lines)
-        await query.edit_message_text(
-            f"👥 <b>Recent Users</b>\n\n{body}\n\n"
-            "<i>Use <code>/user ID</code>, <code>/addcredits ID N</code>, <code>/block ID</code>, or <code>/unblock ID</code>.</i>",
-            parse_mode=ParseMode.HTML,
-            reply_markup=InlineKeyboardMarkup(
-                [
-                    [InlineKeyboardButton("💳 Manage Credits", callback_data="adm:credits")],
-                    [InlineKeyboardButton("🚫 Block / Unblock", callback_data="adm:block")],
-                    [InlineKeyboardButton("⬅ Back", callback_data="adm:menu")],
-                ]
-            ),
-        )
+    if action == "adm:users" or action.startswith("adm:users:"):
+        page_str = action.split(":")[2] if action.startswith("adm:users:") else "0"
+        page = int(page_str) if page_str.isdigit() else 0
+        text, kb = await _render_admin_users_page(page)
+        try:
+            await query.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=kb)
+        except BadRequest as exc:
+            if "not modified" not in str(exc).lower():
+                raise
         return
 
     if action == "adm:credits":
@@ -5159,63 +5300,75 @@ async def _handle_admin_callback(update: Update, context: ContextTypes.DEFAULT_T
         )
         return
 
+    if action == "adm:bc_test":
+        payload = PENDING_BROADCAST.get(user.id)
+        if not payload:
+            await query.edit_message_text("⌛ Broadcast expired. Start again from /admin.")
+            return
+        try:
+            await _send_broadcast_item(context.bot, user.id, payload)
+            await query.answer("Test message sent to your chat!", show_alert=True)
+        except TelegramError as exc:
+            logger.warning("Broadcast test failed for admin %s: %s", user.id, exc)
+            await query.answer(f"Test failed: {str(exc)[:120]}", show_alert=True)
+        return
+
     if action == "adm:bc_send":
         payload = PENDING_BROADCAST.pop(user.id, None)
         if not payload:
             await query.edit_message_text("⌛ Broadcast expired. Start again from /admin.")
             return
         recipients = await DB.get_broadcast_recipients()
+        if not recipients:
+            await query.edit_message_text(
+                "⚠️ <b>No Active Users to Broadcast</b>\n\n"
+                "Your database currently has 0 unblocked users. "
+                "On Render Free, local SQLite resets on redeploy — once users send /start or a link, they'll appear in Users List and receive broadcasts.",
+                parse_mode=ParseMode.HTML,
+                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("⬅ Back to Admin", callback_data="adm:menu")]]),
+            )
+            return
         await query.edit_message_text(
             f"📤 <b>Broadcasting to {len(recipients)} user(s)...</b>",
             parse_mode=ParseMode.HTML,
         )
         sent = 0
+        blocked_count = 0
         failed = 0
         for uid in recipients:
             try:
-                if payload.get("is_media"):
-                    await context.bot.copy_message(
-                        chat_id=uid,
-                        from_chat_id=payload["from_chat_id"],
-                        message_id=payload["message_id"],
-                    )
-                else:
-                    await context.bot.send_message(
-                        chat_id=uid,
-                        text=payload["text"] or "",
-                        parse_mode=ParseMode.HTML,
-                        disable_web_page_preview=True,
-                    )
+                await _send_broadcast_item(context.bot, uid, payload)
                 sent += 1
             except RetryAfter as exc:
                 await asyncio.sleep(float(exc.retry_after) + 0.5)
                 try:
-                    if payload.get("is_media"):
-                        await context.bot.copy_message(
-                            chat_id=uid,
-                            from_chat_id=payload["from_chat_id"],
-                            message_id=payload["message_id"],
-                        )
-                    else:
-                        await context.bot.send_message(
-                            chat_id=uid,
-                            text=payload["text"] or "",
-                            parse_mode=ParseMode.HTML,
-                            disable_web_page_preview=True,
-                        )
+                    await _send_broadcast_item(context.bot, uid, payload)
                     sent += 1
-                except TelegramError:
+                except Forbidden:
+                    blocked_count += 1
+                except TelegramError as exc2:
+                    logger.warning("Broadcast retry failed for %s: %s", uid, exc2)
                     failed += 1
-            except TelegramError:
+            except Forbidden:
+                blocked_count += 1
+            except TelegramError as exc:
+                logger.warning("Broadcast failed for %s: %s", uid, exc)
                 failed += 1
             await asyncio.sleep(0.05)
 
         await query.edit_message_text(
             f"✅ <b>Broadcast Complete!</b>\n\n"
+            f"Total targeted: <b>{len(recipients)}</b>\n"
             f"Sent: <b>{sent}</b>\n"
-            f"Failed / Unavailable: <b>{failed}</b>",
+            f"Blocked / Stopped bot: <b>{blocked_count}</b>\n"
+            f"Failed: <b>{failed}</b>",
             parse_mode=ParseMode.HTML,
-            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("⬅ Back to Admin", callback_data="adm:menu")]]),
+            reply_markup=InlineKeyboardMarkup(
+                [
+                    [InlineKeyboardButton("👥 Users List", callback_data="adm:users:0")],
+                    [InlineKeyboardButton("⬅ Back to Admin", callback_data="adm:menu")],
+                ]
+            ),
         )
         return
 
@@ -5432,12 +5585,13 @@ async def handle_link(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     if not message or not message.text or not user:
         return
 
+    await DB.register_user(user.id, user.username, user.first_name)
+
     # Intercept active admin panel text inputs cleanly without disturbing normal users
     if user.id in ADMIN_IDS and user.id in ADMIN_INPUT_STATE:
         await _handle_admin_text_input(update, context, ADMIN_INPUT_STATE[user.id])
         return
 
-    await DB.register_user(user.id, user.username, user.first_name)
     if not await _ensure_user_allowed(update, context):
         return
 
@@ -6174,7 +6328,16 @@ def main() -> None:
     app.add_handler(CallbackQueryHandler(handle_quality_callback))
     app.add_handler(
         MessageHandler(
-            (filters.PHOTO | filters.VIDEO | filters.Document.ALL | filters.ANIMATION) & ~filters.COMMAND,
+            (
+                filters.PHOTO
+                | filters.VIDEO
+                | filters.Document.ALL
+                | filters.ANIMATION
+                | filters.VOICE
+                | filters.AUDIO
+                | filters.Sticker.ALL
+            )
+            & ~filters.COMMAND,
             handle_admin_media_input,
         )
     )
