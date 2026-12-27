@@ -92,6 +92,8 @@ COOKIES_B64: str = os.getenv("COOKIES_B64", "").strip()
 PROXY_URL: Optional[str] = os.getenv("PROXY_URL") or None
 TERABOX_COOKIE: str = os.getenv("TERABOX_COOKIE", "").strip()
 TERABOX_API_URL: str = os.getenv("TERABOX_API_URL", "").strip()
+DISKWALA_API_URL: str = os.getenv("DISKWALA_API_URL", "").strip()
+DISKWALA_API_KEY: str = os.getenv("DISKWALA_API_KEY", "").strip()
 INSTAGRAM_COOKIE: str = os.getenv("INSTAGRAM_COOKIE", "").strip()
 MAX_CONCURRENT_DOWNLOADS: int = max(1, int(os.getenv("MAX_CONCURRENT_DOWNLOADS", "3")))
 PENDING_TTL_SECONDS: int = 900  # 15 minutes
@@ -114,6 +116,13 @@ TERABOX_DOMAINS = (
     "terasharelink.com",
     "terafileshare.com",
     "freeterabox.com",
+)
+
+DISKWALA_DOMAINS = (
+    "diskwala.com",
+    "diskwala.in",
+    "diskwala.app",
+    "diskwalalink.com",
 )
 
 
@@ -268,6 +277,7 @@ QUALITY_OPTIONS: dict[str, str] = {
     "360": "360p",
     "audio": "MP3",
     "terabox": "Original",
+    "diskwala": "Original",
 }
 
 
@@ -1201,6 +1211,13 @@ def is_terabox_url(url: str) -> bool:
     return any(key in host for key in ("terabox", "1024tera", "terashare", "terafileshare"))
 
 
+def is_diskwala_url(url: str) -> bool:
+    host = (urlparse(url).hostname or "").lower()
+    if any(host == d or host.endswith(f".{d}") for d in DISKWALA_DOMAINS):
+        return True
+    return "diskwala" in host
+
+
 def detect_platform(url: str) -> str:
     host = (urlparse(url).hostname or "").lower()
     if "youtube.com" in host or "youtu.be" in host:
@@ -1217,6 +1234,8 @@ def detect_platform(url: str) -> str:
         return "Reddit"
     if is_terabox_url(url):
         return "TeraBox"
+    if is_diskwala_url(url):
+        return "Diskwala"
     return host.removeprefix("www.") or "Web"
 
 
@@ -1257,6 +1276,19 @@ def friendly_error_message(exc: Exception, is_admin: bool = False) -> str:
             "☁️ TeraBox blocked or couldn't resolve this link.\n\n"
             "Set TERABOX_COOKIE (your ndus cookie) or TERABOX_API_URL in Render → Environment."
         )
+    elif "diskwala" in raw:
+        if is_admin:
+            msg = (
+                "💾 Diskwala blocked direct server access (app-only/Play Integrity protection) "
+                "and couldn't resolve this link.\n\n"
+                "Fix: Set DISKWALA_API_URL (and optional DISKWALA_API_KEY) in Render → Environment "
+                "using a Diskwala resolver API endpoint."
+            )
+        else:
+            msg = (
+                "💾 Diskwala links require a resolver API configured on the bot server, "
+                "so this link can't be downloaded directly right now."
+            )
     elif "private" in raw or "this video is private" in raw:
         msg = "🔒 This media is private. Only public posts can be downloaded."
     elif (
@@ -1402,6 +1434,18 @@ def build_quality_keyboard(req: PendingRequest) -> InlineKeyboardMarkup:
                 InlineKeyboardButton(
                     "📥 Download Video (Original)",
                     callback_data=f"dl:{req.token}:terabox",
+                )
+            ],
+            [InlineKeyboardButton("✖ Cancel", callback_data=f"cancel:{req.token}")],
+        ]
+        return InlineKeyboardMarkup(buttons)
+
+    if req.platform == "Diskwala":
+        buttons = [
+            [
+                InlineKeyboardButton(
+                    "📥 Download Video (Original)",
+                    callback_data=f"dl:{req.token}:diskwala",
                 )
             ],
             [InlineKeyboardButton("✖ Cancel", callback_data=f"cancel:{req.token}")],
@@ -1755,6 +1799,7 @@ async def _download_terabox_hls(
     target_dir: Path,
     out_path: Path,
     progress_callback: Any,
+    custom_headers: Optional[dict[str, str]] = None,
 ) -> list[Path]:
     """Download HLS .ts segments safely within MAX_FILE_SIZE_BYTES and remux to MP4."""
     import httpx
@@ -1766,12 +1811,12 @@ async def _download_terabox_hls(
         if ln.strip() and not ln.strip().startswith("#")
     ]
     if not seg_urls:
-        raise RuntimeError("TeraBox HLS playlist contained no playable video segments.")
+        raise RuntimeError("HLS playlist contained no playable video segments.")
 
     seg_files: list[Path] = []
     downloaded = 0
     total_segs = len(seg_urls)
-    headers = _terabox_headers(referer or "https://www.1024tera.com/")
+    headers = custom_headers if custom_headers is not None else _terabox_headers(referer or "https://www.1024tera.com/")
 
     async with httpx.AsyncClient(timeout=120, follow_redirects=True, headers=headers) as client:
         for idx, seg_url in enumerate(seg_urls, start=1):
@@ -1921,10 +1966,295 @@ async def download_terabox_media(
     return [out_path]
 
 
+# ---------------------------------------------------------------------------
+# Diskwala Resolver & Downloader
+# ---------------------------------------------------------------------------
+def _diskwala_headers(referer: str = "https://www.diskwala.com/") -> dict[str, str]:
+    headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (Linux; Android 13; Mobile) AppleWebKit/537.36 "
+            "(KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36"
+        ),
+        "Accept": "application/json,text/html,application/xhtml+xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "en-US,en;q=0.9",
+        "Referer": referer,
+        "Origin": "https://www.diskwala.com",
+    }
+    return headers
+
+
+def _extract_diskwala_id(url: str) -> Optional[str]:
+    parsed = urlparse(url)
+    m = re.search(r"/app/([A-Za-z0-9_-]{8,})", parsed.path)
+    if m:
+        return m.group(1)
+    m = re.search(r"/(?:file|video|v|share)/([A-Za-z0-9_-]{8,})", parsed.path)
+    if m:
+        return m.group(1)
+    return None
+
+
+def _extract_diskwala_json_fields(data: Any, fallback_id: str = "") -> Optional[dict[str, Any]]:
+    if not isinstance(data, dict):
+        return None
+    candidates: list[dict[str, Any]] = [data]
+    for nested_key in ("data", "result", "response", "file", "video", "media"):
+        nested = data.get(nested_key)
+        if isinstance(nested, dict):
+            candidates.append(nested)
+        elif isinstance(nested, list) and nested and isinstance(nested[0], dict):
+            candidates.append(nested[0])
+
+    url_keys = (
+        "direct_link",
+        "dlink",
+        "download_url",
+        "downloadUrl",
+        "video_url",
+        "videoUrl",
+        "stream_url",
+        "streamUrl",
+        "hls_url",
+        "m3u8_url",
+        "file_url",
+        "fileUrl",
+        "url",
+        "link",
+    )
+    name_keys = ("file_name", "filename", "fileName", "title", "name", "server_filename")
+    size_keys = ("size", "sizebytes", "file_size", "fileSize", "content_length")
+
+    for obj in candidates:
+        found_url = ""
+        is_hls = False
+        for k in url_keys:
+            val = obj.get(k)
+            if isinstance(val, str) and val.startswith(("http://", "https://")):
+                found_url = val.strip()
+                is_hls = k in ("hls_url", "m3u8_url") or ".m3u8" in found_url.lower()
+                break
+        if not found_url:
+            continue
+        title = ""
+        for k in name_keys:
+            val = obj.get(k)
+            if isinstance(val, str) and val.strip():
+                title = val.strip()
+                break
+        if not title:
+            title = f"diskwala_{fallback_id or 'video'}.mp4"
+        size = 0
+        for k in size_keys:
+            val = obj.get(k)
+            if val is not None:
+                try:
+                    size = int(val)
+                    break
+                except (ValueError, TypeError):
+                    pass
+        duration = None
+        if obj.get("duration") is not None:
+            try:
+                duration = int(float(obj["duration"]))
+            except (ValueError, TypeError):
+                duration = None
+        return {
+            "title": title,
+            "dlink": found_url,
+            "mode": "hls" if is_hls else "direct",
+            "m3u8_content": "",
+            "referer": "https://www.diskwala.com/",
+            "size": size,
+            "duration": duration,
+            "is_carousel": False,
+            "item_count": 1,
+        }
+    return None
+
+
+async def resolve_diskwala_media(url: str) -> dict[str, Any]:
+    """Resolve a Diskwala share link via DISKWALA_API_URL or public HTML media metadata."""
+    import httpx
+    from urllib.parse import quote
+
+    file_id = _extract_diskwala_id(url) or ""
+
+    if DISKWALA_API_URL:
+        api_base = DISKWALA_API_URL.strip()
+        if not api_base.startswith(("http://", "https://")):
+            raise RuntimeError("Diskwala DISKWALA_API_URL must start with http:// or https://.")
+        api_headers = {"Accept": "application/json", "User-Agent": "Drop2linkBot/1.0"}
+        if DISKWALA_API_KEY:
+            api_headers["x-api-key"] = DISKWALA_API_KEY
+            api_headers["Authorization"] = f"Bearer {DISKWALA_API_KEY}"
+
+        sep = "&" if "?" in api_base else "?"
+        get_url = f"{api_base}{sep}url={quote(url, safe='')}"
+        last_err = ""
+        async with httpx.AsyncClient(timeout=30, follow_redirects=True, headers=api_headers) as client:
+            for method in ("GET", "POST"):
+                try:
+                    if method == "GET":
+                        resp = await client.get(get_url)
+                    else:
+                        resp = await client.post(api_base, json={"url": url})
+                    if method == "GET" and resp.status_code in (400, 404, 405, 415):
+                        last_err = f"GET HTTP {resp.status_code}"
+                        continue
+                    resp.raise_for_status()
+                    data = resp.json()
+                    parsed = _extract_diskwala_json_fields(data, fallback_id=file_id)
+                    if parsed:
+                        if parsed["mode"] == "hls":
+                            if not is_safe_public_url(parsed["dlink"]):
+                                raise RuntimeError("Diskwala API returned an unsafe stream URL.")
+                            m3u8_resp = await client.get(
+                                parsed["dlink"],
+                                headers=_diskwala_headers("https://www.diskwala.com/"),
+                            )
+                            m3u8_resp.raise_for_status()
+                            parsed["m3u8_content"] = m3u8_resp.text
+                            parsed["referer"] = str(m3u8_resp.url)
+                        return parsed
+                    err_msg = ""
+                    if isinstance(data, dict):
+                        err_msg = str(data.get("message") or data.get("error") or "")
+                    last_err = err_msg or "API JSON returned no playable media URL"
+                except Exception as exc:
+                    last_err = str(exc)[:180]
+                    continue
+        raise RuntimeError(f"Diskwala API resolution failed ({last_err or 'no media URL'}).")
+
+    # Best-effort public HTML scan (only works if the share page embeds a direct media tag)
+    try:
+        async with httpx.AsyncClient(timeout=20, follow_redirects=True, headers=_diskwala_headers()) as client:
+            resp = await client.get(url)
+            if resp.status_code == 200:
+                body = resp.text
+                title_match = re.search(
+                    r'<meta[^>]+property=["\']og:title["\'][^>]+content=["\']([^"\']+)["\']',
+                    body,
+                    re.I,
+                )
+                title = html.unescape(title_match.group(1).strip()) if title_match else f"diskwala_{file_id or 'video'}.mp4"
+                media_patterns = (
+                    r'<meta[^>]+property=["\']og:video(?::secure_url)?["\'][^>]+content=["\'](https?://[^"\']+)["\']',
+                    r'<meta[^>]+name=["\']twitter:player:stream["\'][^>]+content=["\'](https?://[^"\']+)["\']',
+                    r'<(?:video|source)[^>]+src=["\'](https?://[^"\']+\.(?:mp4|m3u8)(?:\?[^"\']*)?)["\']',
+                    r'(https?://[A-Za-z0-9._~:/?#\[\]@!$&\'()*+,;=%-]+\.(?:mp4|m3u8)(?:\?[A-Za-z0-9._~:/?#@!$&\'()*+,;=%-]*)?)',
+                )
+                for pat in media_patterns:
+                    m = re.search(pat, body, re.I)
+                    if not m:
+                        continue
+                    candidate = html.unescape(m.group(1))
+                    if any(skip in candidate.lower() for skip in ("play.google.com", "gstatic.com", "fonts.")):
+                        continue
+                    if not is_safe_public_url(candidate):
+                        continue
+                    is_hls = ".m3u8" in candidate.lower()
+                    m3u8_text = ""
+                    referer = str(resp.url)
+                    if is_hls:
+                        pl = await client.get(candidate, headers=_diskwala_headers(referer))
+                        if pl.status_code != 200 or "#EXTM3U" not in pl.text:
+                            continue
+                        m3u8_text = pl.text
+                        referer = str(pl.url)
+                    return {
+                        "title": title,
+                        "dlink": candidate,
+                        "mode": "hls" if is_hls else "direct",
+                        "m3u8_content": m3u8_text,
+                        "referer": referer,
+                        "size": 0,
+                        "duration": None,
+                        "is_carousel": False,
+                        "item_count": 1,
+                    }
+    except Exception as exc:
+        logger.warning("Diskwala public page check failed: %s", exc)
+
+    raise RuntimeError(
+        "Diskwala resolution failed: DISKWALA_API_URL is not configured and the share page exposes no direct media stream."
+    )
+
+
+async def download_diskwala_media(
+    url: str,
+    target_dir: Path,
+    progress_callback: Any,
+) -> list[Path]:
+    """Download resolved Diskwala media (direct URL or HLS M3U8) within MAX_FILE_SIZE_BYTES."""
+    import httpx
+
+    info = await resolve_diskwala_media(url)
+    safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", info["title"])[:80].strip("_") or "diskwala_video.mp4"
+    if Path(safe_name).suffix.lower() not in (VIDEO_EXTS | IMAGE_EXTS):
+        safe_name = f"{safe_name}.mp4"
+    out_path = target_dir / safe_name
+
+    headers = _diskwala_headers(info.get("referer") or "https://www.diskwala.com/")
+    if info.get("mode") == "hls" and info.get("m3u8_content"):
+        return await _download_terabox_hls(
+            m3u8_content=info["m3u8_content"],
+            referer=info.get("referer") or "https://www.diskwala.com/",
+            target_dir=target_dir,
+            out_path=out_path,
+            progress_callback=progress_callback,
+            custom_headers=headers,
+        )
+
+    dlink = info["dlink"]
+    if not is_safe_public_url(dlink):
+        raise RuntimeError("Diskwala returned an unsafe or invalid download URL.")
+
+    declared_size = int(info.get("size") or 0)
+    if declared_size > MAX_FILE_SIZE_BYTES:
+        raise RuntimeError(
+            f"Diskwala file is {format_bytes(declared_size)}, exceeding Telegram's {MAX_FILE_SIZE_MB:.0f} MB limit."
+        )
+
+    downloaded = 0
+    async with httpx.AsyncClient(timeout=120, follow_redirects=True, headers=headers) as client:
+        async with client.stream("GET", dlink) as resp:
+            resp.raise_for_status()
+            ctype = (resp.headers.get("Content-Type") or "").lower()
+            if "text/html" in ctype:
+                raise RuntimeError("Diskwala returned a web page instead of a media file.")
+            total = int(resp.headers.get("Content-Length") or declared_size or 0)
+            if total > MAX_FILE_SIZE_BYTES:
+                raise RuntimeError(
+                    f"Diskwala file is {format_bytes(total)}, exceeding Telegram's {MAX_FILE_SIZE_MB:.0f} MB limit."
+                )
+            with out_path.open("wb") as fh:
+                async for chunk in resp.aiter_bytes(chunk_size=128 * 1024):
+                    downloaded += len(chunk)
+                    if downloaded > MAX_FILE_SIZE_BYTES:
+                        out_path.unlink(missing_ok=True)
+                        raise RuntimeError(
+                            f"Diskwala file exceeded Telegram's {MAX_FILE_SIZE_MB:.0f} MB limit."
+                        )
+                    fh.write(chunk)
+                    if total:
+                        await progress_callback(downloaded / total * 100.0, format_bytes(downloaded))
+    await progress_callback(100.0, format_bytes(downloaded))
+    return [out_path]
+
+
 async def extract_media_info(url: str) -> dict[str, Any]:
     """Fetch metadata without downloading media files."""
     if is_terabox_url(url):
         info = await resolve_terabox_media(url)
+        return {
+            "title": info["title"],
+            "duration": info["duration"],
+            "is_carousel": False,
+            "item_count": 1,
+        }
+
+    if is_diskwala_url(url):
+        info = await resolve_diskwala_media(url)
         return {
             "title": info["title"],
             "duration": info["duration"],
@@ -2065,6 +2395,9 @@ async def download_media(
 
     if is_terabox_url(url) or quality == "terabox":
         return await download_terabox_media(url, target_dir, edit_progress)
+
+    if is_diskwala_url(url) or quality == "diskwala":
+        return await download_diskwala_media(url, target_dir, edit_progress)
 
     if quality == "carousel" and ENABLE_GALLERY_DL and "instagram.com" in url.lower():
         return await download_instagram_carousel(url, target_dir, edit_progress)
@@ -2814,7 +3147,7 @@ async def _render_download_guide() -> tuple[str, InlineKeyboardMarkup]:
         "<b>Supported Platforms:</b>\n"
         "• YouTube, Shorts &amp; Music (Best–360p / MP3)\n"
         "• Instagram Reels, Posts &amp; Photo Carousels\n"
-        "• TeraBox, TikTok, X (Twitter), Facebook, Reddit &amp; 1,000+ more\n\n"
+        "• TeraBox, Diskwala, TikTok, X (Twitter), Facebook, Reddit &amp; 1,000+ more\n\n"
         f"📦 Max file size: <b>{MAX_FILE_SIZE_MB:.0f} MB</b> (Telegram limit)\n"
         "<i>1 credit is deducted only after a successful download.</i>"
     )
